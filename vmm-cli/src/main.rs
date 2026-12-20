@@ -124,27 +124,39 @@ impl log::Log for TuiLogger {
     fn flush(&self) {}
 }
 
+const MAX_CONSOLE_LINE_BYTES: usize = 4096;
+
 struct ConsoleWriter {
     tx: mpsc::Sender<UiEvent>,
     local_buffer: String,
+}
+
+impl ConsoleWriter {
+    fn push_capped(&mut self, ch: char) {
+        if self.local_buffer.len() >= MAX_CONSOLE_LINE_BYTES {
+            let line = std::mem::take(&mut self.local_buffer);
+            let _ = self.tx.send(UiEvent::Log(line));
+        }
+        self.local_buffer.push(ch);
+    }
 }
 
 impl Write for ConsoleWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         for &b in buf {
             if b == b'\n' {
-                let _ = self.tx.send(UiEvent::Log(self.local_buffer.clone()));
-                self.local_buffer.clear();
+                let line = std::mem::take(&mut self.local_buffer);
+                let _ = self.tx.send(UiEvent::Log(line));
             } else if b == b'\r' {
                 // Ignore CR
             } else if b == b'\t' {
-                self.local_buffer.push(' ');
+                self.push_capped(' ');
             } else if (0x20..=0x7E).contains(&b) {
-                self.local_buffer.push(b as char);
+                self.push_capped(b as char);
             } else if b == 0x1B {
                 // Strip ESC so guest COM1 output cannot inject terminal escape sequences into host TUI
             } else if b >= 0x80 {
-                self.local_buffer.push('?');
+                self.push_capped('?');
             }
         }
         Ok(buf.len())
@@ -152,8 +164,8 @@ impl Write for ConsoleWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.local_buffer.is_empty() {
-            let _ = self.tx.send(UiEvent::Log(self.local_buffer.clone()));
-            self.local_buffer.clear();
+            let line = std::mem::take(&mut self.local_buffer);
+            let _ = self.tx.send(UiEvent::Log(line));
         }
         Ok(())
     }
@@ -449,4 +461,42 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_console_writer_caps_line_buffer_on_1mib_without_newline() {
+        let (tx, rx) = mpsc::channel();
+        let mut writer = ConsoleWriter {
+            tx,
+            local_buffer: String::new(),
+        };
+
+        let payload = vec![b'A'; 1024 * 1024];
+        writer.write_all(&payload).unwrap();
+        assert!(
+            writer.local_buffer.len() <= MAX_CONSOLE_LINE_BYTES,
+            "local_buffer exceeded cap: {}",
+            writer.local_buffer.len()
+        );
+
+        let mut total_bytes = writer.local_buffer.len();
+        let mut flushed_chunks = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if let UiEvent::Log(line) = ev {
+                assert!(
+                    line.len() <= MAX_CONSOLE_LINE_BYTES,
+                    "flushed chunk exceeded cap: {}",
+                    line.len()
+                );
+                total_bytes += line.len();
+                flushed_chunks += 1;
+            }
+        }
+        assert!(flushed_chunks >= 255);
+        assert_eq!(total_bytes, 1024 * 1024);
+    }
 }
