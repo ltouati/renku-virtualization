@@ -230,6 +230,28 @@ struct EglWinsys {
 /// Vulkan 1.3/1.4 support when `VK_ICD_FILENAMES` is not explicitly set by the user.
 const RENKU_VENUS_ICD_PATH: &str = "/boot/system/add-ons/vulkan/icd.d/virtio_icd.x86_64.json";
 
+/// `VENUS_FEAT_VIRGL_VENUS` from `renku-venus/include/graphics/venus/venus_protocol.h`.
+const VENUS_FEAT_VIRGL_VENUS: u32 = 1 << 0;
+
+/// Wire-compatible layout of `struct venus_rsp_hello` (`venus_protocol.h`).
+#[repr(C)]
+struct VenusRspHello {
+    protocol_version: u32,
+    server_features: u32,
+    max_contexts: u32,
+    vk_api_version: u32,
+    vk_driver_version: u32,
+    vk_vendor_id: u32,
+    vk_device_id: u32,
+    vk_device_type: u32,
+    device_name: [u8; 128],
+    backend_name: [u8; 32],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VenusRspHello>() == 192);
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VirglInitStrategy {
     callback_version: c_int,
@@ -265,27 +287,165 @@ fn virgl_init_strategies(has_egl: bool, is_gles: bool) -> Vec<VirglInitStrategy>
     strategies
 }
 
-fn select_venus_icd_path(existing_env: Option<&str>, icd_exists: bool) -> Option<&'static str> {
-    if existing_env.is_some_and(|v| !v.is_empty()) || !icd_exists {
-        None
-    } else {
-        Some(RENKU_VENUS_ICD_PATH)
-    }
+#[derive(Debug, Default, PartialEq, Eq)]
+struct VirglEnvPlan {
+    vk_icd_filenames: Option<&'static str>,
+    renku_venus_socket: Option<String>,
+    gallium_driver: Option<&'static str>,
 }
 
-/// Configure `VK_ICD_FILENAMES` to prefer Mesa's RenkuOS VirtIO-Venus Vulkan ICD when unset.
+fn decide_virgl_env(
+    existing_vk_icd: Option<&str>,
+    existing_venus_sock: Option<&str>,
+    existing_gallium: Option<&str>,
+    icd_exists: bool,
+    probed_venus_socket: Option<&str>,
+) -> VirglEnvPlan {
+    let mut plan = VirglEnvPlan::default();
+    let has_vk_icd = existing_vk_icd.is_some_and(|v| !v.is_empty());
+    let has_venus_sock = existing_venus_sock.is_some_and(|v| !v.is_empty());
+    let has_gallium = existing_gallium.is_some_and(|v| !v.is_empty());
+
+    if let Some(sock) = probed_venus_socket {
+        if icd_exists && !has_vk_icd {
+            plan.vk_icd_filenames = Some(RENKU_VENUS_ICD_PATH);
+        }
+        if !has_venus_sock {
+            plan.renku_venus_socket = Some(sock.to_string());
+        }
+    } else if !has_gallium {
+        // On RenkuOS Mesa 26.x, letting EGL default to Zink when no Venus/Vulkan
+        // physical device is available aborts in libEGL_mesa.so (__pthread_mutex_lock
+        // mutex->owner == -1). Force llvmpipe so EGL initializes or falls back cleanly.
+        plan.gallium_driver = Some("llvmpipe");
+    }
+    plan
+}
+
+/// Probe `libvenus_transport.so` to check whether a live `gpu_microvm` advertises
+/// `VENUS_FEAT_VIRGL_VENUS` (required by Mesa's `libvulkan_virtio.so` for Zink).
+/// Returns the working Venus socket path if available.
+fn probe_venus_virgl_support(existing_venus_sock: Option<&str>) -> Option<String> {
+    type FnConnect =
+        unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut c_void) -> c_int;
+    type FnDisconnect = unsafe extern "C" fn(*mut c_void);
+    type FnInfo = unsafe extern "C" fn(*mut c_void) -> *const VenusRspHello;
+
+    let lib_candidates = [
+        "libvenus_transport.so",
+        "/boot/system/lib/libvenus_transport.so",
+    ];
+    let mut handle: *mut c_void = ptr::null_mut();
+    for lib in lib_candidates {
+        if let Ok(cpath) = CString::new(lib) {
+            let h = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if !h.is_null() {
+                handle = h;
+                break;
+            }
+        }
+    }
+    if handle.is_null() {
+        return None;
+    }
+
+    let connect_sym = unsafe { libc::dlsym(handle, c"venus_client_connect".as_ptr()) };
+    let disconnect_sym = unsafe { libc::dlsym(handle, c"venus_client_disconnect".as_ptr()) };
+    let info_sym = unsafe { libc::dlsym(handle, c"venus_client_info".as_ptr()) };
+    if connect_sym.is_null() || disconnect_sym.is_null() || info_sym.is_null() {
+        unsafe { libc::dlclose(handle) };
+        return None;
+    }
+
+    let connect: FnConnect = unsafe { std::mem::transmute(connect_sym) };
+    let disconnect: FnDisconnect = unsafe { std::mem::transmute(disconnect_sym) };
+    let info: FnInfo = unsafe { std::mem::transmute(info_sym) };
+
+    let mut sock_candidates: Vec<String> = Vec::new();
+    if let Some(s) = existing_venus_sock
+        && !s.is_empty()
+    {
+        sock_candidates.push(s.to_string());
+    }
+    for default_sock in ["/var/run/venus/renku-venus.sock", "/tmp/renku-venus.sock"] {
+        if !sock_candidates.iter().any(|s| s == default_sock) {
+            sock_candidates.push(default_sock.to_string());
+        }
+    }
+
+    let mut result = None;
+    for sock in sock_candidates {
+        if !std::path::Path::new(&sock).exists() {
+            continue;
+        }
+        let Ok(csock) = CString::new(sock.as_str()) else {
+            continue;
+        };
+        let mut client: *mut c_void = ptr::null_mut();
+        let rc = unsafe { connect(csock.as_ptr(), c"vmm-virgl-probe".as_ptr(), &mut client) };
+        if rc != 0 || client.is_null() {
+            continue;
+        }
+        let hello = unsafe { info(client) };
+        let has_virgl_venus = if !hello.is_null() {
+            let features = unsafe { (*hello).server_features };
+            (features & VENUS_FEAT_VIRGL_VENUS) != 0
+        } else {
+            false
+        };
+        unsafe { disconnect(client) };
+        if has_virgl_venus {
+            result = Some(sock);
+            break;
+        }
+        log::info!(
+            "VirtIO-GPU 3D: Venus daemon at {sock} does not advertise VENUS_FEAT_VIRGL_VENUS; avoiding Zink"
+        );
+    }
+
+    unsafe { libc::dlclose(handle) };
+    result
+}
+
+/// Configure `VK_ICD_FILENAMES`, `RENKU_VENUS_SOCKET`, and `GALLIUM_DRIVER` before EGL init.
+///
+/// When `gpu_microvm` advertises `VENUS_FEAT_VIRGL_VENUS`, points Mesa Zink at Mesa's
+/// VirtIO-Venus Vulkan ICD and the live Venus socket. Otherwise forces `GALLIUM_DRIVER=llvmpipe`
+/// (if unset) so RenkuOS Mesa's Zink teardown does not abort on missing Vulkan physical devices.
 ///
 /// # Safety
 /// Must be called while the process is single-threaded (before spawning VMM worker threads).
 pub unsafe fn configure_venus_zink_env() {
-    let existing = std::env::var("VK_ICD_FILENAMES").ok();
+    let existing_vk_icd = std::env::var("VK_ICD_FILENAMES").ok();
+    let existing_venus_sock = std::env::var("RENKU_VENUS_SOCKET").ok();
+    let existing_gallium = std::env::var("GALLIUM_DRIVER").ok();
     let icd_exists = std::path::Path::new(RENKU_VENUS_ICD_PATH).is_file();
-    if let Some(icd) = select_venus_icd_path(existing.as_deref(), icd_exists) {
-        // SAFETY: Caller guarantees single-threaded execution before worker thread spawn.
-        unsafe {
+    let probed_sock = probe_venus_virgl_support(existing_venus_sock.as_deref());
+
+    let plan = decide_virgl_env(
+        existing_vk_icd.as_deref(),
+        existing_venus_sock.as_deref(),
+        existing_gallium.as_deref(),
+        icd_exists,
+        probed_sock.as_deref(),
+    );
+
+    // SAFETY: Caller guarantees single-threaded execution before worker thread spawn.
+    unsafe {
+        if let Some(icd) = plan.vk_icd_filenames {
             std::env::set_var("VK_ICD_FILENAMES", icd);
+            log::info!("VirtIO-GPU 3D: configured VK_ICD_FILENAMES={icd}");
         }
-        log::info!("VirtIO-GPU 3D: configured VK_ICD_FILENAMES={icd}");
+        if let Some(sock) = plan.renku_venus_socket {
+            std::env::set_var("RENKU_VENUS_SOCKET", &sock);
+            log::info!("VirtIO-GPU 3D: configured RENKU_VENUS_SOCKET={sock}");
+        }
+        if let Some(drv) = plan.gallium_driver {
+            std::env::set_var("GALLIUM_DRIVER", drv);
+            log::info!(
+                "VirtIO-GPU 3D: Venus VirGL unavailable, configured GALLIUM_DRIVER={drv}"
+            );
+        }
     }
 }
 
@@ -1102,16 +1262,42 @@ mod tests {
     }
 
     #[test]
-    fn test_select_venus_icd_path_respects_existing_env_and_presence() {
-        assert_eq!(
-            select_venus_icd_path(None, true),
-            Some(RENKU_VENUS_ICD_PATH)
+    fn test_decide_virgl_env_with_live_venus_sets_icd_and_socket() {
+        let plan = decide_virgl_env(
+            None,
+            None,
+            None,
+            true,
+            Some("/var/run/venus/renku-venus.sock"),
         );
+        assert_eq!(plan.vk_icd_filenames, Some(RENKU_VENUS_ICD_PATH));
         assert_eq!(
-            select_venus_icd_path(Some(""), true),
-            Some(RENKU_VENUS_ICD_PATH)
+            plan.renku_venus_socket.as_deref(),
+            Some("/var/run/venus/renku-venus.sock")
         );
-        assert_eq!(select_venus_icd_path(Some("/custom/icd.json"), true), None);
-        assert_eq!(select_venus_icd_path(None, false), None);
+        assert_eq!(plan.gallium_driver, None);
+    }
+
+    #[test]
+    fn test_decide_virgl_env_respects_user_overrides() {
+        let plan = decide_virgl_env(
+            Some("/custom/icd.json"),
+            Some("/custom/venus.sock"),
+            None,
+            true,
+            Some("/var/run/venus/renku-venus.sock"),
+        );
+        assert_eq!(plan, VirglEnvPlan::default());
+
+        let no_venus_custom = decide_virgl_env(None, None, Some("zink"), true, None);
+        assert_eq!(no_venus_custom, VirglEnvPlan::default());
+    }
+
+    #[test]
+    fn test_decide_virgl_env_without_venus_forces_llvmpipe_to_avoid_zink_abort() {
+        let plan = decide_virgl_env(None, None, None, true, None);
+        assert_eq!(plan.vk_icd_filenames, None);
+        assert_eq!(plan.renku_venus_socket, None);
+        assert_eq!(plan.gallium_driver, Some("llvmpipe"));
     }
 }
