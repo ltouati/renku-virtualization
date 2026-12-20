@@ -219,6 +219,13 @@ fn main() -> anyhow::Result<()> {
         vmm::os::smp::MAX_VCPUS
     );
 
+    if args.gpu {
+        // SAFETY: Called on the main thread before any VMM worker threads are spawned.
+        unsafe {
+            vmm::devices::virtio::virgl::configure_venus_zink_env();
+        }
+    }
+
     // Use Linux64Guest to setup the machine
     let mut guest = Linux64Guest::new(
         args.kernel,

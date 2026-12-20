@@ -225,6 +225,70 @@ struct EglWinsys {
     terminate: FnEglTerminate,
 }
 
+/// Mesa's full Vulkan 1.4 VirtIO-Venus ICD backed by `renku-venus`'s `vn_renderer_renku.c`.
+/// Prefer this over the lightweight `renku_venus_icd.json` shim so Mesa Zink gets full
+/// Vulkan 1.3/1.4 support when `VK_ICD_FILENAMES` is not explicitly set by the user.
+const RENKU_VENUS_ICD_PATH: &str = "/boot/system/add-ons/vulkan/icd.d/virtio_icd.x86_64.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VirglInitStrategy {
+    callback_version: c_int,
+    use_egl_display_cb: bool,
+    flags: c_int,
+    label: &'static str,
+}
+
+/// Ordered `virgl_renderer_init` strategies.
+///
+/// Strategy 1 uses `version = 1` with caller-supplied GL context callbacks (`create_gl_context`,
+/// `destroy_gl_context`, `make_current`) and no `get_egl_display`, which works even when
+/// `libvirglrenderer.so` is built without internal EGL support (as on RenkuOS) while still
+/// running on our EGL/Zink/Venus context.
+/// Strategy 2 falls back to `version = 4` + `VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_USE_SURFACELESS`
+/// when `has_egl` is true.
+fn virgl_init_strategies(has_egl: bool, is_gles: bool) -> Vec<VirglInitStrategy> {
+    let gles_flag = if is_gles { VIRGL_RENDERER_USE_GLES } else { 0 };
+    let mut strategies = vec![VirglInitStrategy {
+        callback_version: 1,
+        use_egl_display_cb: false,
+        flags: gles_flag,
+        label: "caller GL winsys (v1)",
+    }];
+    if has_egl {
+        strategies.push(VirglInitStrategy {
+            callback_version: 4,
+            use_egl_display_cb: true,
+            flags: VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_USE_SURFACELESS | gles_flag,
+            label: "surfaceless EGL (v4)",
+        });
+    }
+    strategies
+}
+
+fn select_venus_icd_path(existing_env: Option<&str>, icd_exists: bool) -> Option<&'static str> {
+    if existing_env.is_some_and(|v| !v.is_empty()) || !icd_exists {
+        None
+    } else {
+        Some(RENKU_VENUS_ICD_PATH)
+    }
+}
+
+/// Configure `VK_ICD_FILENAMES` to prefer Mesa's RenkuOS VirtIO-Venus Vulkan ICD when unset.
+///
+/// # Safety
+/// Must be called while the process is single-threaded (before spawning VMM worker threads).
+pub unsafe fn configure_venus_zink_env() {
+    let existing = std::env::var("VK_ICD_FILENAMES").ok();
+    let icd_exists = std::path::Path::new(RENKU_VENUS_ICD_PATH).is_file();
+    if let Some(icd) = select_venus_icd_path(existing.as_deref(), icd_exists) {
+        // SAFETY: Caller guarantees single-threaded execution before worker thread spawn.
+        unsafe {
+            std::env::set_var("VK_ICD_FILENAMES", icd);
+        }
+        log::info!("VirtIO-GPU 3D: configured VK_ICD_FILENAMES={icd}");
+    }
+}
+
 impl EglWinsys {
     fn try_init() -> Result<Box<Self>, String> {
         let candidates = [
@@ -802,8 +866,9 @@ impl DynVirglBackend {
         };
 
         let has_egl = matches!(winsys.inner, GlWinsysInner::Egl(_));
+        let cookie = (&mut *winsys as *mut GlWinsys) as *mut c_void;
         let mut callbacks = Box::new(VirglRendererCallbacks {
-            version: if has_egl { 4 } else { 1 },
+            version: 1,
             write_fence: Some(virgl_write_fence_cb),
             create_gl_context: Some(virgl_create_gl_ctx_cb),
             destroy_gl_context: Some(virgl_destroy_gl_ctx_cb),
@@ -811,26 +876,36 @@ impl DynVirglBackend {
             get_drm_fd: None,
             write_context_fence: None,
             get_server_fd: None,
-            get_egl_display: if has_egl {
+            get_egl_display: None,
+        });
+
+        let mut last_rc = -1;
+        let mut chosen_label = "";
+        for strat in virgl_init_strategies(has_egl, winsys.is_gles()) {
+            callbacks.version = strat.callback_version;
+            callbacks.get_egl_display = if strat.use_egl_display_cb {
                 Some(virgl_get_egl_display_cb)
             } else {
                 None
-            },
-        });
-
-        let cookie = (&mut *winsys as *mut GlWinsys) as *mut c_void;
-        let init_flags = if winsys.is_gles() {
-            VIRGL_RENDERER_USE_GLES
-        } else {
-            0
-        };
-        let rc = unsafe { (fns.init)(cookie, init_flags, &mut *callbacks) };
-        if rc != 0 {
+            };
+            let rc = unsafe { (fns.init)(cookie, strat.flags, &mut *callbacks) };
+            if rc == 0 {
+                last_rc = 0;
+                chosen_label = strat.label;
+                break;
+            }
+            log::debug!(
+                "VirtIO-GPU 3D: virgl_renderer_init ({}) returned {rc}",
+                strat.label
+            );
+            last_rc = rc;
+        }
+        if last_rc != 0 {
             unsafe { libc::dlclose(handle) };
-            return Err(format!("virgl_renderer_init failed with error {rc}"));
+            return Err(format!("virgl_renderer_init failed with error {last_rc}"));
         }
 
-        log::info!("VirtIO-GPU 3D: virglrenderer initialized via caller GL winsys");
+        log::info!("VirtIO-GPU 3D: virglrenderer initialized via {chosen_label}");
         Ok(Self {
             handle,
             fns,
@@ -992,5 +1067,51 @@ impl VirglBackend for DynVirglBackend {
 
     fn poll(&mut self) {
         unsafe { (self.fns.poll)() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_virgl_init_strategies_prefers_caller_winsys_v1_before_egl_v4() {
+        let egl_gl = virgl_init_strategies(true, false);
+        assert_eq!(egl_gl.len(), 2);
+        assert_eq!(egl_gl[0].callback_version, 1);
+        assert!(!egl_gl[0].use_egl_display_cb);
+        assert_eq!(egl_gl[0].flags, 0);
+        assert_eq!(egl_gl[1].callback_version, 4);
+        assert!(egl_gl[1].use_egl_display_cb);
+        assert_eq!(
+            egl_gl[1].flags,
+            VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_USE_SURFACELESS
+        );
+
+        let egl_gles = virgl_init_strategies(true, true);
+        assert_eq!(egl_gles[0].flags, VIRGL_RENDERER_USE_GLES);
+        assert_eq!(
+            egl_gles[1].flags,
+            VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_USE_SURFACELESS | VIRGL_RENDERER_USE_GLES
+        );
+
+        let osmesa = virgl_init_strategies(false, false);
+        assert_eq!(osmesa.len(), 1);
+        assert_eq!(osmesa[0].callback_version, 1);
+        assert!(!osmesa[0].use_egl_display_cb);
+    }
+
+    #[test]
+    fn test_select_venus_icd_path_respects_existing_env_and_presence() {
+        assert_eq!(
+            select_venus_icd_path(None, true),
+            Some(RENKU_VENUS_ICD_PATH)
+        );
+        assert_eq!(
+            select_venus_icd_path(Some(""), true),
+            Some(RENKU_VENUS_ICD_PATH)
+        );
+        assert_eq!(select_venus_icd_path(Some("/custom/icd.json"), true), None);
+        assert_eq!(select_venus_icd_path(None, false), None);
     }
 }
