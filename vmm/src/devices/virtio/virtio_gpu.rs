@@ -87,7 +87,7 @@ const MAX_RESOURCE_ARRAY: u32 = 2048;
 const MAX_RESOURCE_LEVELS: u32 = 16;
 const MAX_RESOURCE_SAMPLES: u32 = 16;
 const MAX_RESOURCES: usize = 4096;
-const MAX_TOTAL_RESOURCE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_TOTAL_RESOURCE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_CAPSET_BYTES: usize = 64 * 1024;
 const MAX_CONTEXTS: usize = 256;
 const MAX_BACKING_ENTRIES: usize = 16_384;
@@ -190,8 +190,27 @@ fn is_supported_format(fmt: u32) -> bool {
     )
 }
 
+/// Return bytes-per-pixel for common Gallium/VirGL `pipe_format` IDs so 1-byte YUV video planes
+/// (`R8_UNORM`) and 2-byte UV/16-bit textures (`R8G8_UNORM`, `B5G6R5`, `R16`) are not overestimated.
+fn virgl_format_bpp(format: u32) -> usize {
+    match format {
+        // 8-bit single-channel formats: L8/A8/I8_UNORM (9..=11), R8_UNORM (64), R8_SNORM (74),
+        // L8_SRGB (95), S8_UINT (166), R8_UINT (188), R8_SINT (213).
+        9..=11 | 64 | 74 | 95 | 166 | 188 | 213 => 1,
+        // 16-bit formats: B5G5R5A1/B4G4R4A4/B5G6R5 (5..=7), L8A8/L16/UYVY/YUYV/Z16 (12..=16),
+        // R16_UNORM (48), R16_SNORM (56), R8G8_UNORM (65), R8G8_SNORM (75), R16_FLOAT (91),
+        // L8A8_SRGB (96), R8G8_UINT (189), R16_UINT (192), R8G8_SINT (214), R16_SINT (217).
+        5..=7 | 12..=16 | 48 | 56 | 65 | 75 | 91 | 96 | 189 | 192 | 214 | 217 => 2,
+        _ => 4,
+    }
+}
+
 fn estimate_3d_resource_bytes(args: &VirglResourceCreateArgs) -> Option<usize> {
-    let bpp: usize = if args.target == 0 { 1 } else { 4 };
+    let bpp: usize = if args.target == 0 {
+        1
+    } else {
+        virgl_format_bpp(args.format)
+    };
     let width = usize::try_from(args.width).ok()?;
     let height = usize::try_from(args.height.max(1)).ok()?;
     let depth = usize::try_from(args.depth.max(1)).ok()?;
@@ -2021,32 +2040,26 @@ mod tests {
 
         {
             let mut guard = dev.state.lock().unwrap();
-            // Two 8192x8192 BGRA resources = 2 * 256 MiB = 512 MiB (exact budget)
-            let resp1 = VirtioGpuDevice::handle_ctrl_cmd(
-                &mut guard,
-                &mem,
-                &make_create_2d(1, 8192, 8192),
-                None,
-            );
-            assert_eq!(read_u32_le(&resp1, 0), VIRTIO_GPU_RESP_OK_NODATA);
-
-            let resp2 = VirtioGpuDevice::handle_ctrl_cmd(
-                &mut guard,
-                &mem,
-                &make_create_2d(2, 8192, 8192),
-                None,
-            );
-            assert_eq!(read_u32_le(&resp2, 0), VIRTIO_GPU_RESP_OK_NODATA);
+            // Four 8192x8192 BGRA resources = 4 * 256 MiB = 1 GiB (exact budget)
+            for id in 1..=4 {
+                let resp = VirtioGpuDevice::handle_ctrl_cmd(
+                    &mut guard,
+                    &mem,
+                    &make_create_2d(id, 8192, 8192),
+                    None,
+                );
+                assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+            }
 
             // Any additional resource exceeds MAX_TOTAL_RESOURCE_BYTES -> OUT_OF_MEMORY
-            let resp3 = VirtioGpuDevice::handle_ctrl_cmd(
+            let resp_over = VirtioGpuDevice::handle_ctrl_cmd(
                 &mut guard,
                 &mem,
-                &make_create_2d(3, 4, 4),
+                &make_create_2d(5, 4, 4),
                 None,
             );
-            assert_eq!(read_u32_le(&resp3, 0), VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
-            assert_eq!(guard.resources.len(), 2);
+            assert_eq!(read_u32_le(&resp_over, 0), VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+            assert_eq!(guard.resources.len(), 4);
 
             // Unref resource 1 reclaims 256 MiB
             let resp_unref =
@@ -2054,13 +2067,13 @@ mod tests {
             assert_eq!(read_u32_le(&resp_unref, 0), VIRTIO_GPU_RESP_OK_NODATA);
 
             // Creating another 8192x8192 resource now succeeds
-            let resp4 = VirtioGpuDevice::handle_ctrl_cmd(
+            let resp_reclaimed = VirtioGpuDevice::handle_ctrl_cmd(
                 &mut guard,
                 &mem,
-                &make_create_2d(3, 8192, 8192),
+                &make_create_2d(5, 8192, 8192),
                 None,
             );
-            assert_eq!(read_u32_le(&resp4, 0), VIRTIO_GPU_RESP_OK_NODATA);
+            assert_eq!(read_u32_le(&resp_reclaimed, 0), VIRTIO_GPU_RESP_OK_NODATA);
         }
 
         // Device reset must reclaim the full budget
@@ -2120,29 +2133,84 @@ mod tests {
         assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
         assert!(virgl.ops.is_empty());
 
-        // Two 256 MiB 3D textures succeed; third fails before calling virgl
-        let ok1 = make_create_3d(3, PIPE_TEXTURE_2D, 8192, 8192, 1, 1, 1);
-        let ok2 = make_create_3d(4, PIPE_TEXTURE_2D, 8192, 8192, 1, 1, 1);
-        let over = make_create_3d(5, PIPE_TEXTURE_2D, 64, 64, 1, 1, 1);
-        assert_eq!(
-            read_u32_le(
-                &VirtioGpuDevice::handle_ctrl_cmd(&mut guard, &mem, &ok1, Some(&mut virgl)),
-                0
-            ),
-            VIRTIO_GPU_RESP_OK_NODATA
-        );
-        assert_eq!(
-            read_u32_le(
-                &VirtioGpuDevice::handle_ctrl_cmd(&mut guard, &mem, &ok2, Some(&mut virgl)),
-                0
-            ),
-            VIRTIO_GPU_RESP_OK_NODATA
-        );
-        assert_eq!(virgl.ops.len(), 2);
+        // Four 256 MiB 3D textures (1 GiB total) succeed; fifth fails before calling virgl
+        for id in 3..=6 {
+            let ok = make_create_3d(id, PIPE_TEXTURE_2D, 8192, 8192, 1, 1, 1);
+            assert_eq!(
+                read_u32_le(
+                    &VirtioGpuDevice::handle_ctrl_cmd(&mut guard, &mem, &ok, Some(&mut virgl)),
+                    0
+                ),
+                VIRTIO_GPU_RESP_OK_NODATA
+            );
+        }
+        assert_eq!(virgl.ops.len(), 4);
 
+        let over = make_create_3d(7, PIPE_TEXTURE_2D, 64, 64, 1, 1, 1);
         let resp = VirtioGpuDevice::handle_ctrl_cmd(&mut guard, &mem, &over, Some(&mut virgl));
         assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
-        assert_eq!(virgl.ops.len(), 2);
+        assert_eq!(virgl.ops.len(), 4);
+    }
+
+    #[test]
+    fn test_virtio_gpu_3d_format_aware_bpp_and_1gib_headroom() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap();
+        let mut dev = VirtioGpuDevice::<MockBackend>::new_with_backend(
+            1280,
+            720,
+            Box::new(MockVirgl::default()),
+        )
+        .unwrap();
+        dev.set_memory(mem.clone());
+
+        // 1. R8_UNORM (64) YUV video plane billed at 1 bpp, R8G8_UNORM (65) UV plane at 2 bpp.
+        let y_args = VirglResourceCreateArgs {
+            handle: 1,
+            target: PIPE_TEXTURE_2D,
+            format: 64, // VIRGL_FORMAT_R8_UNORM
+            bind: VIRGL_RES_BIND_SAMPLER_VIEW,
+            width: 1920,
+            height: 1080,
+            depth: 1,
+            array_size: 1,
+            last_level: 0,
+            nr_samples: 0,
+            flags: 0,
+        };
+        assert_eq!(estimate_3d_resource_bytes(&y_args), Some(1920 * 1080));
+
+        let uv_args = VirglResourceCreateArgs {
+            format: 65, // VIRGL_FORMAT_R8G8_UNORM
+            width: 960,
+            height: 540,
+            ..y_args
+        };
+        assert_eq!(estimate_3d_resource_bytes(&uv_args), Some(960 * 540 * 2));
+
+        // 2. Multi-texture >512 MiB workload (3 * 256 MiB = 768 MiB) succeeds under 1 GiB cap.
+        let mut virgl = MockVirgl::default();
+        let mut guard = dev.state.lock().unwrap();
+        for id in 1..=3u32 {
+            let mut req = vec![0u8; CTRL_HDR_SIZE + 48];
+            req[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+                VIRTIO_GPU_CMD_RESOURCE_CREATE_3D,
+                0,
+                0,
+                0,
+            ));
+            req[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&id.to_le_bytes());
+            req[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8]
+                .copy_from_slice(&PIPE_TEXTURE_2D.to_le_bytes());
+            req[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 12]
+                .copy_from_slice(&VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM.to_le_bytes());
+            req[CTRL_HDR_SIZE + 16..CTRL_HDR_SIZE + 20].copy_from_slice(&8192u32.to_le_bytes());
+            req[CTRL_HDR_SIZE + 20..CTRL_HDR_SIZE + 24].copy_from_slice(&8192u32.to_le_bytes());
+            req[CTRL_HDR_SIZE + 24..CTRL_HDR_SIZE + 28].copy_from_slice(&1u32.to_le_bytes());
+            req[CTRL_HDR_SIZE + 28..CTRL_HDR_SIZE + 32].copy_from_slice(&1u32.to_le_bytes());
+            let resp = VirtioGpuDevice::handle_ctrl_cmd(&mut guard, &mem, &req, Some(&mut virgl));
+            assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        }
+        assert_eq!(guard.total_resource_bytes, 3 * 256 * 1024 * 1024);
     }
 
     #[test]
