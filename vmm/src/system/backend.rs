@@ -49,6 +49,14 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn hva_map(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32;
 
+    /// Attach an existing shared host virtual address range without replacing its
+    /// backing mapping (requires `nvmm_hva_attach` in host `libnvmm.so`).
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn hva_attach(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32 {
+        unsafe { self.hva_map(mach, hva, size) }
+    }
+
     /// Unmap a previously mapped host virtual address.
     /// # Safety
     /// Dereferences raw pointers.
@@ -444,6 +452,16 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn hva_map(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32 {
         unsafe { nvmm_hva_map(mach.as_ptr(), hva, size) }
+    }
+
+    unsafe fn hva_attach(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32 {
+        type FnHvaAttach = unsafe extern "C" fn(*mut NvmmMachine, usize, usize) -> libc::c_int;
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"nvmm_hva_attach".as_ptr()) };
+        if sym.is_null() {
+            return -1;
+        }
+        let func: FnHvaAttach = unsafe { std::mem::transmute(sym) };
+        unsafe { func(mach.as_ptr(), hva, size) }
     }
 
     unsafe fn hva_unmap(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32 {

@@ -131,7 +131,7 @@ impl<B: HypervisorBackend> NvmmBlobMapper<B> {
 
 impl<B: HypervisorBackend> HostBlobMapper for NvmmBlobMapper<B> {
     unsafe fn map_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32> {
-        let rc = unsafe { self.backend.hva_map(&self.mach, hva, size) };
+        let rc = unsafe { self.backend.hva_attach(&self.mach, hva, size) };
         if rc != 0 {
             return Err(rc);
         }
