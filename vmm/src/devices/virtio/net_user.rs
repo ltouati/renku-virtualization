@@ -51,6 +51,18 @@ const DHCP_SERVER_PORT: u16 = 67;
 const DHCP_CLIENT_PORT: u16 = 68;
 const DNS_PORT: u16 = 53;
 
+/// Construct a VirtIO-Net `smoltcp` TCP socket with zero-latency VirtIO settings
+/// (no 10 ms delayed ACKs, no Nagle stalls).
+fn new_tcp_socket() -> TcpSocket<'static> {
+    let mut sock = TcpSocket::new(
+        TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
+        TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
+    );
+    sock.set_ack_delay(None);
+    sock.set_nagle_enabled(false);
+    sock
+}
+
 /// In-memory Ethernet PHY bridging `VirtioNetDevice` and `smoltcp::iface::Interface`.
 struct VirtualPhy {
     /// Guest -> smoltcp frames.
@@ -817,14 +829,7 @@ impl UserNetBackend {
             }
         };
 
-        let mut sock = TcpSocket::new(
-            TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
-            TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
-        );
-        // Zero-latency VirtIO link: disable delayed ACKs and Nagle so guest
-        // upload bursts never stall waiting 10ms for smoltcp window ACKs.
-        sock.set_ack_delay(None);
-        sock.set_nagle_enabled(false);
+        let mut sock = new_tcp_socket();
         let listen_ep = IpListenEndpoint {
             addr: Some(IpAddress::Ipv4(to_smol_v4(dst_ip))),
             port: dst_port,
@@ -871,12 +876,7 @@ impl UserNetBackend {
             }
 
             let local_port = self.alloc_ephemeral_port();
-            let mut sock = TcpSocket::new(
-                TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
-                TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
-            );
-            sock.set_ack_delay(None);
-            sock.set_nagle_enabled(false);
+            let mut sock = new_tcp_socket();
             let remote = (IpAddress::Ipv4(to_smol_v4(self.cfg.guest_ip)), guest_port);
             let local = (
                 IpAddress::Ipv4(to_smol_v4(self.cfg.gateway_ip)),
@@ -1264,8 +1264,9 @@ impl NetBackend for UserNetBackend {
     }
 
     fn poll_and_wait(&mut self, wake_rx_fd: RawFd, max_wait: Duration) -> io::Result<()> {
-        // If we already have frames queued for the guest, return immediately.
-        if !self.phy.tx_queue.is_empty() {
+        // If we already have frames queued for the guest or deferred guest RX frames
+        // waiting for smoltcp polling, return immediately without sleeping.
+        if !self.phy.tx_queue.is_empty() || !self.phy.rx_queue.is_empty() {
             return Ok(());
         }
 
@@ -2139,5 +2140,14 @@ mod tests {
             opt_in_backend.resolve_outbound_target(Ipv4Addr::new(10, 0, 2, 2), 8080),
             Some(Ipv4Addr::LOCALHOST)
         );
+    }
+
+    #[test]
+    fn test_new_tcp_socket_disables_delayed_ack_and_nagle() {
+        let sock = new_tcp_socket();
+        assert_eq!(sock.ack_delay(), None);
+        assert!(!sock.nagle_enabled());
+        assert_eq!(sock.recv_capacity(), TCP_SOCKET_BUF_SIZE);
+        assert_eq!(sock.send_capacity(), TCP_SOCKET_BUF_SIZE);
     }
 }
