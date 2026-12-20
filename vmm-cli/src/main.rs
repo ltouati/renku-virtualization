@@ -5,9 +5,25 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use ui::{UiEvent, run_tui};
+use vmm::devices::virtio::virtio_blk::DiskFormat;
 use vmm::os::Linux64Guest;
 use vmm::system::VmmSystem;
 use vmm::system::nvmm::system::NVMMSystem;
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliDiskFormat {
+    Raw,
+    Qcow2,
+}
+
+impl From<CliDiskFormat> for DiskFormat {
+    fn from(fmt: CliDiskFormat) -> Self {
+        match fmt {
+            CliDiskFormat::Raw => Self::Raw,
+            CliDiskFormat::Qcow2 => Self::Qcow2,
+        }
+    }
+}
 
 /// Simple VMM to boot Linux
 #[derive(Parser, Debug)]
@@ -29,9 +45,13 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     cpus: u8,
 
-    /// Path to a raw disk image
+    /// Path to a disk image (raw or qcow2)
     #[arg(short, long)]
     disk: Option<PathBuf>,
+
+    /// Explicit disk image format (`raw` or `qcow2`; defaults to host path extension, never probes guest sector 0)
+    #[arg(long, value_enum)]
+    disk_format: Option<CliDiskFormat>,
 
     /// Share a host directory read-write via VirtIO-9P (`PATH` using tag "host", or `TAG:PATH`)
     #[arg(long)]
@@ -208,6 +228,9 @@ fn main() -> anyhow::Result<()> {
         args.initrd,
     )
     .with_cpus(args.cpus);
+    if let Some(fmt) = args.disk_format {
+        guest = guest.with_disk_format(fmt.into());
+    }
     if let Some(share_spec) = args.share {
         let (tag, path) = if let Some((t, p)) = share_spec.split_once(':')
             && !t.is_empty()
@@ -498,5 +521,26 @@ mod tests {
         }
         assert!(flushed_chunks >= 255);
         assert_eq!(total_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn test_cli_disk_format_parsing() {
+        let default_args = Args::try_parse_from(["vmm-cli", "--kernel", "/k"]).unwrap();
+        assert_eq!(default_args.disk_format, None);
+
+        let raw_args =
+            Args::try_parse_from(["vmm-cli", "--kernel", "/k", "--disk-format", "raw"]).unwrap();
+        assert_eq!(raw_args.disk_format.map(DiskFormat::from), Some(DiskFormat::Raw));
+
+        let qcow2_args =
+            Args::try_parse_from(["vmm-cli", "--kernel", "/k", "--disk-format", "qcow2"]).unwrap();
+        assert_eq!(
+            qcow2_args.disk_format.map(DiskFormat::from),
+            Some(DiskFormat::Qcow2)
+        );
+
+        assert!(
+            Args::try_parse_from(["vmm-cli", "--kernel", "/k", "--disk-format", "vmdk"]).is_err()
+        );
     }
 }

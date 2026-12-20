@@ -38,7 +38,7 @@ use crate::devices::virtio::msix::{MsiSender, MsixConfig};
 use crate::devices::virtio::net_backend::NetConfig;
 use crate::devices::virtio::virtio_9p::Virtio9pDevice;
 use crate::devices::virtio::virtio_balloon::VirtioBalloonDevice;
-use crate::devices::virtio::virtio_blk::BlockDevice;
+use crate::devices::virtio::virtio_blk::{BlockDevice, DiskFormat};
 use crate::devices::virtio::virtio_fs::VirtioFsDevice;
 use crate::devices::virtio::virtio_gpu::VirtioGpuDevice;
 use crate::devices::virtio::virtio_net::VirtioNetDevice;
@@ -126,6 +126,7 @@ pub struct Linux64Guest {
     pub memory_size_mib: u64,
     pub num_cpus: u8,
     pub disk_path: Option<PathBuf>,
+    pub disk_format: Option<DiskFormat>,
     pub initrd_path: Option<PathBuf>,
     pub shared_dir: Option<(String, PathBuf)>,
     pub shared_dir_idmap: Option<(u32, u32)>,
@@ -156,6 +157,7 @@ impl Linux64Guest {
             memory_size_mib,
             num_cpus: 1,
             disk_path,
+            disk_format: None,
             initrd_path,
             shared_dir: None,
             shared_dir_idmap: None,
@@ -182,6 +184,18 @@ impl Linux64Guest {
     pub fn with_cpus(mut self, cpus: u8) -> Self {
         self.num_cpus = cpus.clamp(1, MAX_VCPUS);
         self
+    }
+
+    #[must_use]
+    pub fn with_disk_format(mut self, format: DiskFormat) -> Self {
+        self.disk_format = Some(format);
+        self
+    }
+
+    #[must_use]
+    pub fn effective_disk_format(&self, disk_path: &std::path::Path) -> DiskFormat {
+        self.disk_format
+            .unwrap_or_else(|| DiskFormat::from_path(disk_path))
     }
 
     #[must_use]
@@ -896,8 +910,9 @@ impl Linux64Guest {
                     "Guest RAM ({} MiB) overlaps Modern PCI MMIO window at {VIRTIO_BALLOON_MMIO_BAR0:#x}",
                     self.memory_size_mib
                 );
+                let disk_format = self.effective_disk_format(disk_path);
                 info!(
-                    "Initializing VirtIO Block (Modern PCI 1.0 + MSI-X, Slot {VIRTIO_BLK_SLOT}, BAR0 {VIRTIO_BLK_MMIO_BAR0:#x}) with {}",
+                    "Initializing VirtIO Block (Modern PCI 1.0 + MSI-X, Slot {VIRTIO_BLK_SLOT}, BAR0 {VIRTIO_BLK_MMIO_BAR0:#x}) with {} (format: {disk_format:?})",
                     disk_path.display()
                 );
                 let disk_file = std::fs::OpenOptions::new()
@@ -906,8 +921,8 @@ impl Linux64Guest {
                     .open(disk_path)
                     .context("Failed to open disk image")?;
 
-                // Create Block Device
-                let mut block_dev = BlockDevice::<B>::new(disk_file)?;
+                // Create Block Device with explicit host-configured DiskFormat (never probes guest sector 0)
+                let mut block_dev = BlockDevice::<B>::new_with_format(disk_file, disk_format)?;
                 let blk_msix = make_msix(1);
                 {
                     // Configure Device Internals
@@ -3663,6 +3678,33 @@ mod tests {
                 .unwrap()
                 .pio_read(PioAddress(0x3F8), &mut buf)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_effective_disk_format_defaults_to_host_path_and_honors_override() {
+        let guest = Linux64Guest::new(PathBuf::from("/k"), String::new(), 64, None, None);
+        assert_eq!(
+            guest.effective_disk_format(std::path::Path::new("/disks/rootfs.qcow2")),
+            DiskFormat::Qcow2
+        );
+        assert_eq!(
+            guest.effective_disk_format(std::path::Path::new("/disks/rootfs.img")),
+            DiskFormat::Raw
+        );
+
+        let forced_raw = Linux64Guest::new(PathBuf::from("/k"), String::new(), 64, None, None)
+            .with_disk_format(DiskFormat::Raw);
+        assert_eq!(
+            forced_raw.effective_disk_format(std::path::Path::new("/disks/rootfs.qcow2")),
+            DiskFormat::Raw
+        );
+
+        let forced_qcow2 = Linux64Guest::new(PathBuf::from("/k"), String::new(), 64, None, None)
+            .with_disk_format(DiskFormat::Qcow2);
+        assert_eq!(
+            forced_qcow2.effective_disk_format(std::path::Path::new("/disks/rootfs.img")),
+            DiskFormat::Qcow2
         );
     }
 }
