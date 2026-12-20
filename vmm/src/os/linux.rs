@@ -1367,8 +1367,19 @@ impl Linux64Guest {
                     self.memory_size_mib
                 );
                 let mut gpu_dev = VirtioGpuDevice::<B>::new_with_virgl(1280, 720)?;
+                let venus_enabled = gpu_dev.is_venus_enabled();
+                if venus_enabled {
+                    use crate::devices::virtio::venus::{
+                        VIRTIO_GPU_SHM_BAR2_GPA, VIRTIO_GPU_SHM_BAR2_SIZE,
+                    };
+                    gpu_dev.set_blob_mapper(
+                        vcpus[0].machine.blob_mapper(),
+                        VIRTIO_GPU_SHM_BAR2_GPA,
+                        VIRTIO_GPU_SHM_BAR2_SIZE,
+                    );
+                }
                 info!(
-                    "Initializing VirtIO-GPU (Modern PCI 1.0, Slot {VIRTIO_GPU_SLOT}, IRQ {VIRTIO_GPU_IRQ}, BAR0 {VIRTIO_GPU_MMIO_BAR0:#x}, virgl={})",
+                    "Initializing VirtIO-GPU (Modern PCI 1.0, Slot {VIRTIO_GPU_SLOT}, IRQ {VIRTIO_GPU_IRQ}, BAR0 {VIRTIO_GPU_MMIO_BAR0:#x}, virgl={}, venus={venus_enabled})",
                     gpu_dev.is_virgl_enabled()
                 );
                 gpu_dev.set_memory(guest_mem.clone());
@@ -1386,13 +1397,25 @@ impl Linux64Guest {
                     }
                 });
 
-                let virtio_pci_gpu = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
+                let mut pci_gpu = VirtioPciModernDevice::new_with_msix(
                     gpu_dev,
                     VIRTIO_GPU_IRQ,
                     VIRTIO_GPU_MMIO_BAR0,
                     ack_handler,
                     Some(gpu_msix),
-                )));
+                );
+                if venus_enabled {
+                    use crate::devices::virtio::venus::{
+                        VIRTIO_GPU_SHM_BAR2_GPA, VIRTIO_GPU_SHM_BAR2_SIZE,
+                        VIRTIO_GPU_SHM_ID_HOST_VISIBLE,
+                    };
+                    pci_gpu = pci_gpu.with_shared_memory_bar2(
+                        VIRTIO_GPU_SHM_BAR2_GPA,
+                        VIRTIO_GPU_SHM_BAR2_SIZE,
+                        VIRTIO_GPU_SHM_ID_HOST_VISIBLE,
+                    );
+                }
+                let virtio_pci_gpu = Arc::new(Mutex::new(pci_gpu));
 
                 pci_host
                     .lock()

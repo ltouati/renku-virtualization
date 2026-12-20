@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_truncation)]
 use crate::devices::ivshmem::IvshmemHostBacking;
+use crate::devices::virtio::venus::{HostBlobMapper, NvmmBlobMapper};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::Vcpu;
 use anyhow::{Result, anyhow};
@@ -13,7 +14,7 @@ use vm_memory::{
 
 /// A Virtual Machine instance.
 pub struct Machine<B: HypervisorBackend> {
-    pub(crate) raw: B::MachineHandle,
+    pub(crate) raw: Arc<B::MachineHandle>,
     pub device_mgr: Arc<RwLock<IoManager>>,
     pub(crate) backend: Arc<B>,
     /// Retained references to mapped guest memory so `Machine::drop` always runs
@@ -40,7 +41,7 @@ impl<B: HypervisorBackend> Machine<B> {
     #[must_use]
     pub fn new(raw: B::MachineHandle, backend: Arc<B>) -> Self {
         Self {
-            raw,
+            raw: Arc::new(raw),
             device_mgr: Arc::new(RwLock::new(IoManager::new())),
             backend,
             mapped_guest_mem: Vec::new(),
@@ -49,7 +50,7 @@ impl<B: HypervisorBackend> Machine<B> {
     }
 
     pub(crate) fn raw_ptr(&self) -> *const B::MachineHandle {
-        &raw const self.raw
+        Arc::as_ptr(&self.raw)
     }
 
     pub fn create_vcpu(&self, id: u32) -> Result<Vcpu<'_, B>> {
@@ -136,5 +137,18 @@ impl<B: HypervisorBackend> Machine<B> {
         // always precedes `munmap`.
         self.ivshmem_backings.push(backing);
         res
+    }
+
+    /// Create a narrow `HostBlobMapper` handle for mapping/unmapping VirtIO-GPU
+    /// host-visible blobs into guest EPT/NPT.
+    #[must_use]
+    pub fn blob_mapper(&self) -> Arc<dyn HostBlobMapper>
+    where
+        B: 'static,
+    {
+        Arc::new(NvmmBlobMapper::new(
+            Arc::clone(&self.backend),
+            Arc::clone(&self.raw),
+        ))
     }
 }

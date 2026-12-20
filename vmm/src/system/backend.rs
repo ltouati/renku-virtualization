@@ -5,7 +5,8 @@ use crate::system::nvmm::sys::{
     NVMM_X64_STATE_FPU, NVMM_X64_STATE_GPRS, NVMM_X64_STATE_INTR, NVMM_X64_STATE_MSRS,
     NVMM_X64_STATE_SEGS, NvmmCpuid, NvmmCpuidSet, NvmmMachine, NvmmVcpu, NvmmVcpuConfCpuid,
     NvmmVcpuConfCpuidMask, NvmmVcpuConfCpuidUnion, NvmmX64Event, NvmmX64EventUnion, NvmmX64State,
-    nvmm_gpa_map, nvmm_hva_map, nvmm_machine_destroy, nvmm_vcpu_configure, nvmm_vcpu_create,
+    nvmm_gpa_map, nvmm_gpa_unmap, nvmm_hva_map, nvmm_hva_unmap, nvmm_machine_destroy,
+    nvmm_vcpu_configure, nvmm_vcpu_create,
     nvmm_vcpu_destroy, nvmm_vcpu_dump, nvmm_vcpu_getstate, nvmm_vcpu_inject, nvmm_vcpu_run,
     nvmm_vcpu_setstate,
 };
@@ -48,6 +49,13 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn hva_map(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32;
 
+    /// Unmap a previously mapped host virtual address.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn hva_unmap(&self, _mach: &Self::MachineHandle, _hva: usize, _size: usize) -> i32 {
+        0
+    }
+
     /// Map a guest physical address.
     /// # Safety
     /// Dereferences raw pointers.
@@ -59,6 +67,19 @@ pub trait HypervisorBackend: Send + Sync {
         size: usize,
         flags: i32,
     ) -> i32;
+
+    /// Unmap a previously mapped guest physical address range.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn gpa_unmap(
+        &self,
+        _mach: &Self::MachineHandle,
+        _hva: usize,
+        _gpa: u64,
+        _size: usize,
+    ) -> i32 {
+        0
+    }
 
     /// Create a VCPU.
     /// # Safety
@@ -425,6 +446,10 @@ impl HypervisorBackend for NvmmBackend {
         unsafe { nvmm_hva_map(mach.as_ptr(), hva, size) }
     }
 
+    unsafe fn hva_unmap(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32 {
+        unsafe { nvmm_hva_unmap(mach.as_ptr(), hva, size) }
+    }
+
     unsafe fn gpa_map(
         &self,
         mach: &Self::MachineHandle,
@@ -434,6 +459,16 @@ impl HypervisorBackend for NvmmBackend {
         flags: i32,
     ) -> i32 {
         unsafe { nvmm_gpa_map(mach.as_ptr(), hva, gpa, size, flags) }
+    }
+
+    unsafe fn gpa_unmap(
+        &self,
+        mach: &Self::MachineHandle,
+        hva: usize,
+        gpa: u64,
+        size: usize,
+    ) -> i32 {
+        unsafe { nvmm_gpa_unmap(mach.as_ptr(), hva, gpa, size) }
     }
 
     unsafe fn vcpu_create(

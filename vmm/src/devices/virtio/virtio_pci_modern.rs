@@ -33,12 +33,16 @@ const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+pub const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
 
 const CAP_COMMON_PTR: u8 = 0x40;
 const CAP_NOTIFY_PTR: u8 = 0x50;
 const CAP_ISR_PTR: u8 = 0x64;
 const CAP_DEVICE_PTR: u8 = 0x74;
 const CAP_MSIX_PTR: u8 = 0x84;
+const CAP_SHM_PTR: u8 = 0x90;
+
+const PCI_BAR_MEM_64BIT_PREFETCH: u32 = 0x0C;
 
 pub const MODERN_BAR_SIZE: u32 = 0x8000;
 pub const COMMON_CFG_OFFSET: u64 = 0x0000;
@@ -54,6 +58,9 @@ pub struct VirtioPciModernDevice<T> {
     device: T,
     num_queues: u32,
     bar0: u32,
+    /// Optional 64-bit prefetchable BAR2/BAR3 shared-memory aperture (`(base, size)`).
+    shm_bar2: Option<(u64, u64)>,
+    shm_bar2_probing: (bool, bool),
     command: u16,
     status: u16,
     interrupt_line: u8,
@@ -140,6 +147,8 @@ impl<T: VirtioConfigAccess> VirtioPciModernDevice<T> {
             device,
             num_queues,
             bar0: bar0 & !(MODERN_BAR_SIZE - 1),
+            shm_bar2: None,
+            shm_bar2_probing: (false, false),
             command: PCI_COMMAND_MEMORY,
             status: PCI_STATUS_CAP_LIST,
             interrupt_line,
@@ -155,6 +164,44 @@ impl<T: VirtioConfigAccess> VirtioPciModernDevice<T> {
 
     pub fn device_mut(&mut self) -> &mut T {
         &mut self.device
+    }
+
+    /// Attach a 64-bit prefetchable PCI BAR2/BAR3 shared-memory aperture and expose a
+    /// `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (`virtio_pci_cap64`, type 8) capability pointing
+    /// to it (VirtIO 1.2 §4.1.4.10). `size` must be a non-zero power of two >= 4 KiB and
+    /// `base` must be `size`-aligned.
+    pub fn with_shared_memory_bar2(mut self, base: u64, size: u64, shmid: u8) -> Self {
+        assert!(
+            size >= 4096 && size.is_power_of_two(),
+            "Shared memory BAR2 size must be a power of two >= 4096"
+        );
+        let aligned_base = base & !(size - 1);
+        self.shm_bar2 = Some((aligned_base, size));
+
+        // Link previous tail capability (MSIX if present, else DEVICE_CFG) to CAP_SHM_PTR.
+        if self.msix.is_some() {
+            self.cap_space[CAP_MSIX_PTR as usize + 1] = CAP_SHM_PTR;
+        } else {
+            self.cap_space[CAP_DEVICE_PTR as usize + 1] = CAP_SHM_PTR;
+        }
+
+        // struct virtio_pci_cap64 (24 bytes):
+        //   cap_vndr=0x09, cap_next=0, cap_len=24, cfg_type=8, bar=2, id=shmid,
+        //   offset=0, length=size_lo, offset_hi=0, length_hi=size_hi
+        let off = CAP_SHM_PTR as usize;
+        self.cap_space[off] = PCI_CAP_ID_VNDR;
+        self.cap_space[off + 1] = 0;
+        self.cap_space[off + 2] = 24;
+        self.cap_space[off + 3] = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG;
+        self.cap_space[off + 4] = 2; // BAR2
+        self.cap_space[off + 5] = shmid;
+        self.cap_space[off + 6] = 0;
+        self.cap_space[off + 7] = 0;
+        self.cap_space[off + 8..off + 12].copy_from_slice(&0u32.to_le_bytes()); // offset_lo
+        self.cap_space[off + 12..off + 16].copy_from_slice(&(size as u32).to_le_bytes());
+        self.cap_space[off + 16..off + 20].copy_from_slice(&0u32.to_le_bytes()); // offset_hi
+        self.cap_space[off + 20..off + 24].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+        self
     }
 
     pub fn bump_config_generation(&mut self) {
@@ -250,6 +297,30 @@ where
             }
             0x0C => 0x0000_4008, // Latency Timer (64) / Cache Line Size (8) / Header Type (0)
             0x10 => self.bar0,   // BAR0: 32-bit non-prefetchable MMIO (bits 0..3 = 0)
+            0x18 => {
+                if let Some((base, size)) = self.shm_bar2 {
+                    if self.shm_bar2_probing.0 {
+                        let mask = !(size - 1);
+                        (mask as u32) | PCI_BAR_MEM_64BIT_PREFETCH
+                    } else {
+                        ((base as u32) & !0xF) | PCI_BAR_MEM_64BIT_PREFETCH
+                    }
+                } else {
+                    0
+                }
+            }
+            0x1C => {
+                if let Some((base, size)) = self.shm_bar2 {
+                    if self.shm_bar2_probing.1 {
+                        let mask = !(size - 1);
+                        (mask >> 32) as u32
+                    } else {
+                        (base >> 32) as u32
+                    }
+                } else {
+                    0
+                }
+            }
             0x2C => {
                 // VirtIO 1.0 spec 4.1.2.1: Subsystem Device ID >= 0x40 for non-transitional devices.
                 let subsys_id = 0x0040u16.saturating_add(device_type as u16);
@@ -259,7 +330,10 @@ where
             0x3C => 0x0000_0100 | u32::from(self.interrupt_line),
             o if o == u32::from(CAP_MSIX_PTR) => {
                 if let Some(msix) = self.msix.as_ref() {
-                    (u32::from(msix.msg_ctrl()) << 16) | u32::from(PCI_CAP_ID_MSIX)
+                    let next = self.cap_space[CAP_MSIX_PTR as usize + 1];
+                    (u32::from(msix.msg_ctrl()) << 16)
+                        | (u32::from(next) << 8)
+                        | u32::from(PCI_CAP_ID_MSIX)
                 } else {
                     0
                 }
@@ -290,6 +364,30 @@ where
                 } else {
                     self.bar0 = val & mask;
                     debug!("VirtIO Modern PCI MMIO BAR0 mapped to {:#x}", self.bar0);
+                }
+            }
+            0x18 => {
+                if let Some((base, size)) = self.shm_bar2 {
+                    let mask_lo = !(size - 1) as u32;
+                    if (val & mask_lo) == mask_lo {
+                        self.shm_bar2_probing.0 = true;
+                    } else {
+                        self.shm_bar2_probing.0 = false;
+                        let new_base = (base & 0xFFFF_FFFF_0000_0000) | u64::from(val & mask_lo);
+                        self.shm_bar2 = Some((new_base, size));
+                    }
+                }
+            }
+            0x1C => {
+                if let Some((base, size)) = self.shm_bar2 {
+                    let mask_hi = (!(size - 1) >> 32) as u32;
+                    if (val & mask_hi) == mask_hi {
+                        self.shm_bar2_probing.1 = true;
+                    } else {
+                        self.shm_bar2_probing.1 = false;
+                        let new_base = (u64::from(val & mask_hi) << 32) | (base & 0xFFFF_FFFF);
+                        self.shm_bar2 = Some((new_base, size));
+                    }
                 }
             }
             0x3C => {
@@ -1087,5 +1185,66 @@ mod tests {
         pci.device.with_config(|c| {
             assert_eq!(c.driver_features, 1u64 << VIRTIO_F_VERSION_1);
         });
+    }
+
+    #[test]
+    fn test_modern_pci_shared_memory_cap_and_64bit_bar2_sizing() {
+        let dev = DummyModernDevice::new();
+        let msix = Arc::new(MsixConfig::new(2, Arc::new(|_, _| {})));
+        let shm_base: u64 = 0xE800_0000;
+        let shm_size: u64 = 128 * 1024 * 1024;
+        let mut pci = VirtioPciModernDevice::new_with_msix(
+            dev,
+            10,
+            0xE003_0000,
+            Box::new(|| {}),
+            Some(msix),
+        )
+        .with_shared_memory_bar2(shm_base, shm_size, 0);
+        let io_mgr = RwLock::new(IoManager::new());
+
+        // Traverse PCI capability list from 0x34 and find SHARED_MEMORY_CFG (type 8)
+        let mut ptr = pci.read_config(0x34, 4) & 0xFF;
+        let mut found_shm = false;
+        let mut hops = 0;
+        while ptr != 0 && hops < 16 {
+            let hdr = pci.read_config(ptr, 4);
+            let cap_id = (hdr & 0xFF) as u8;
+            let next = (hdr >> 8) & 0xFF;
+            let cap_len = ((hdr >> 16) & 0xFF) as u8;
+            let cfg_type = ((hdr >> 24) & 0xFF) as u8;
+            if cap_id == PCI_CAP_ID_VNDR && cfg_type == VIRTIO_PCI_CAP_SHARED_MEMORY_CFG {
+                assert_eq!(cap_len, 24);
+                let bar_id = pci.read_config(ptr + 4, 4);
+                assert_eq!(bar_id & 0xFF, 2); // BAR2
+                assert_eq!((bar_id >> 8) & 0xFF, 0); // shmid 0
+                assert_eq!(pci.read_config(ptr + 8, 4), 0); // offset_lo
+                assert_eq!(pci.read_config(ptr + 12, 4), shm_size as u32); // length_lo
+                assert_eq!(pci.read_config(ptr + 16, 4), 0); // offset_hi
+                assert_eq!(pci.read_config(ptr + 20, 4), (shm_size >> 32) as u32);
+                found_shm = true;
+            }
+            ptr = next;
+            hops += 1;
+        }
+        assert!(found_shm, "VIRTIO_PCI_CAP_SHARED_MEMORY_CFG not in PCI cap list");
+
+        // Verify BAR2/BAR3 initial values & 64-bit sizing probe
+        assert_eq!(pci.read_config(0x18, 4), (shm_base as u32) | PCI_BAR_MEM_64BIT_PREFETCH);
+        assert_eq!(pci.read_config(0x1C, 4), 0);
+
+        pci.write_config(0x18, 0xFFFF_FFFF, 4, &io_mgr);
+        pci.write_config(0x1C, 0xFFFF_FFFF, 4, &io_mgr);
+        assert_eq!(
+            pci.read_config(0x18, 4),
+            (!(shm_size - 1) as u32) | PCI_BAR_MEM_64BIT_PREFETCH
+        );
+        assert_eq!(pci.read_config(0x1C, 4), 0xFFFF_FFFF);
+
+        // Restore BAR2/BAR3 base address
+        pci.write_config(0x18, shm_base as u32, 4, &io_mgr);
+        pci.write_config(0x1C, 0, 4, &io_mgr);
+        assert_eq!(pci.read_config(0x18, 4), (shm_base as u32) | PCI_BAR_MEM_64BIT_PREFETCH);
+        assert_eq!(pci.read_config(0x1C, 4), 0);
     }
 }

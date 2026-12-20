@@ -421,12 +421,19 @@ unsafe extern "C" {
     pub fn nvmm_vcpu_run(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu) -> c_int;
 
     pub fn nvmm_hva_map(mach: *mut NvmmMachine, hva: uintptr_t, size: size_t) -> c_int;
+    pub fn nvmm_hva_unmap(mach: *mut NvmmMachine, hva: uintptr_t, size: size_t) -> c_int;
     pub fn nvmm_gpa_map(
         mach: *mut NvmmMachine,
         hva: uintptr_t,
         gpa: GpAddr,
         size: size_t,
         flags: c_int,
+    ) -> c_int;
+    pub fn nvmm_gpa_unmap(
+        mach: *mut NvmmMachine,
+        hva: uintptr_t,
+        gpa: GpAddr,
+        size: size_t,
     ) -> c_int;
 
     pub fn nvmm_vcpu_getstate(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu, flags: u64) -> c_int;
@@ -498,12 +505,25 @@ pub unsafe fn nvmm_hva_map(_mach: *mut NvmmMachine, _hva: uintptr_t, _size: size
     0
 }
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_hva_unmap(_mach: *mut NvmmMachine, _hva: uintptr_t, _size: size_t) -> c_int {
+    0
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
 pub unsafe fn nvmm_gpa_map(
     _mach: *mut NvmmMachine,
     _hva: uintptr_t,
     _gpa: GpAddr,
     _size: size_t,
     _flags: c_int,
+) -> c_int {
+    0
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_gpa_unmap(
+    _mach: *mut NvmmMachine,
+    _hva: uintptr_t,
+    _gpa: GpAddr,
+    _size: size_t,
 ) -> c_int {
     0
 }

@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: MIT
+//! Runtime `dlopen` wrapper around `libvenus_transport.so` for VirtIO-GPU
+//! `CAPSET_VENUS` (`CONTEXT_INIT` + `RESOURCE_BLOB`) passthrough to RenkuOS `gpu_microvm`.
+//!
+//! Keeps `vmm` free of a link-time dependency on `renku-venus` while enabling native
+//! Vulkan 1.3/1.4 (`VIRTIO_GPU_CAPSET_VENUS = 4`) and zero-copy host-visible BAR2
+//! blob mappings whenever `gpu_microvm` advertises `VENUS_FEAT_VIRGL_VENUS`.
+
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ptr;
+use std::sync::Arc;
+
+use crate::system::backend::HypervisorBackend;
+
+/// VirtIO-GPU capset ID for Venus (`VIRGL_RENDERER_CAPSET_VENUS = 4`).
+pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4;
+
+/// `VENUS_FEAT_VIRGL_VENUS` from `renku-venus/include/graphics/venus/venus_protocol.h`.
+pub const VENUS_FEAT_VIRGL_VENUS: u32 = 1 << 0;
+
+/// VirtIO-GPU PCI host-visible shared memory BAR2 default GPA & size (128 MiB, aligned).
+/// Placed at `0xE800_0000..0xF000_0000` to avoid colliding with Modern PCI BAR0s
+/// (`0xE000_0000..0xE003_8000`), IVSHMEM BAR2 (`0xE400_0000..0xE600_0000`),
+/// IOAPIC (`0xFEC0_0000`), and LAPIC (`0xFEE0_0000`).
+pub const VIRTIO_GPU_SHM_BAR2_GPA: u64 = 0xE800_0000;
+pub const VIRTIO_GPU_SHM_BAR2_SIZE: u64 = 128 * 1024 * 1024;
+pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: u8 = 0;
+
+/// `NVMM_PROT_READ | NVMM_PROT_WRITE` (never `NVMM_PROT_EXEC` for GPU blob memory).
+const NVMM_PROT_RW: i32 = 0x1 | 0x2;
+
+const VENUS_CAPSET_MAX_DATA: usize = 1024;
+const VENUS_MAX_INLINE_CS: usize = 60 * 1024;
+
+// ---------------------------------------------------------------------------
+// Exact `renku-venus` C ABI structs (`venus_protocol.h` / `venus_client.h`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VenusRspHello {
+    protocol_version: u32,
+    server_features: u32,
+    max_contexts: u32,
+    vk_api_version: u32,
+    vk_driver_version: u32,
+    vk_vendor_id: u32,
+    vk_device_id: u32,
+    vk_device_type: u32,
+    device_name: [u8; 128],
+    backend_name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VenusRspGetCapset {
+    capset_id: u32,
+    capset_version: u32,
+    data_size: u32,
+    reserved: u32,
+    data: [u8; VENUS_CAPSET_MAX_DATA],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct VenusBlob {
+    resource_id: u32,
+    shm_offset: u64,
+    size: u64,
+    host_ptr: *mut c_void,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VenusRspHello>() == 192);
+    assert!(std::mem::size_of::<VenusRspGetCapset>() == 16 + VENUS_CAPSET_MAX_DATA);
+    assert!(std::mem::size_of::<VenusBlob>() == 32);
+};
+
+// ---------------------------------------------------------------------------
+// Host-visible blob EPT/NPT mapper abstraction (ISP + DIP)
+// ---------------------------------------------------------------------------
+
+/// Narrow capability for mapping/unmapping page-aligned host virtual memory into
+/// the guest's VirtIO-GPU host-visible PCI BAR2 GPA window (read/write, non-exec).
+pub trait HostBlobMapper: Send + Sync {
+    /// Map `[hva, hva + size)` at `gpa` (read/write, non-executable).
+    ///
+    /// # Safety
+    /// Caller must ensure `[hva, hva + size)` is a valid, page-aligned host mapping
+    /// that stays alive until `unmap_blob` is called.
+    unsafe fn map_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32>;
+
+    /// Unmap `[hva, hva + size)` from `gpa`.
+    ///
+    /// # Safety
+    /// Must match a prior successful `map_blob(hva, gpa, size)`.
+    unsafe fn unmap_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32>;
+}
+
+/// Production `HostBlobMapper` backed by NVMM `hva_map`/`gpa_map` and `gpa_unmap`/`hva_unmap`.
+pub struct NvmmBlobMapper<B: HypervisorBackend> {
+    backend: Arc<B>,
+    mach: Arc<B::MachineHandle>,
+}
+
+impl<B: HypervisorBackend> NvmmBlobMapper<B> {
+    pub fn new(backend: Arc<B>, mach: Arc<B::MachineHandle>) -> Self {
+        Self { backend, mach }
+    }
+}
+
+impl<B: HypervisorBackend> HostBlobMapper for NvmmBlobMapper<B> {
+    unsafe fn map_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32> {
+        let rc = unsafe { self.backend.hva_map(&self.mach, hva, size) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        let rc = unsafe { self.backend.gpa_map(&self.mach, hva, gpa, size, NVMM_PROT_RW) };
+        if rc != 0 {
+            let _ = unsafe { self.backend.hva_unmap(&self.mach, hva, size) };
+            return Err(rc);
+        }
+        Ok(())
+    }
+
+    unsafe fn unmap_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32> {
+        let rc1 = unsafe { self.backend.gpa_unmap(&self.mach, hva, gpa, size) };
+        let rc2 = unsafe { self.backend.hva_unmap(&self.mach, hva, size) };
+        if rc1 != 0 {
+            Err(rc1)
+        } else if rc2 != 0 {
+            Err(rc2)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Venus GPU backend trait (DIP — mockable in unit tests)
+// ---------------------------------------------------------------------------
+
+/// Descriptor for a host-visible Venus blob returned by `VenusBackend::blob_create`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VenusBlobMapping {
+    pub host_ptr: usize,
+    pub size: usize,
+    /// VirtIO-GPU map cache type (`1 = VIRTIO_GPU_MAP_CACHE_CACHED`).
+    pub map_info: u32,
+}
+
+/// Abstract Venus 3D/Vulkan backend for VirtIO-GPU `CAPSET_VENUS` contexts & blobs.
+pub trait VenusBackend: Send {
+    fn get_capset_info(&mut self) -> (u32, u32);
+    fn fill_caps(&mut self, version: u32, out: &mut [u8]);
+    fn ctx_create(&mut self, guest_ctx_id: u32, name: &[u8]) -> Result<(), i32>;
+    fn ctx_destroy(&mut self, guest_ctx_id: u32);
+    fn blob_create(
+        &mut self,
+        guest_ctx_id: u32,
+        guest_res_id: u32,
+        blob_mem: u32,
+        blob_flags: u32,
+        blob_id: u64,
+        size: u64,
+    ) -> Result<VenusBlobMapping, i32>;
+    fn blob_destroy(&mut self, guest_res_id: u32);
+    fn submit_cs(&mut self, guest_ctx_id: u32, cmd: &[u8], wait_reply: bool) -> Result<(), i32>;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic `libvenus_transport.so` backend
+// ---------------------------------------------------------------------------
+
+type FnConnect = unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut c_void) -> c_int;
+type FnDisconnect = unsafe extern "C" fn(*mut c_void);
+type FnInfo = unsafe extern "C" fn(*mut c_void) -> *const VenusRspHello;
+type FnGetCapset =
+    unsafe extern "C" fn(*mut c_void, u32, u32, *mut VenusRspGetCapset) -> c_int;
+type FnCtxCreate = unsafe extern "C" fn(*mut c_void, u32, *const c_char, *mut u32) -> c_int;
+type FnCtxDestroy = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+type FnBlobCreate =
+    unsafe extern "C" fn(*mut c_void, u32, u32, u32, u64, u64, *mut VenusBlob) -> c_int;
+type FnBlobDestroy = unsafe extern "C" fn(*mut c_void, u32, *mut VenusBlob) -> c_int;
+type FnSubmitCs = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const VenusBlob,
+    u64,
+    *const c_void,
+    u32,
+    u32,
+    bool,
+    *mut u64,
+) -> c_int;
+
+struct VenusFns {
+    dl: *mut c_void,
+    disconnect: FnDisconnect,
+    get_capset: FnGetCapset,
+    ctx_create: FnCtxCreate,
+    ctx_destroy: FnCtxDestroy,
+    blob_create: FnBlobCreate,
+    blob_destroy: FnBlobDestroy,
+    submit_cs: FnSubmitCs,
+}
+
+impl Drop for VenusFns {
+    fn drop(&mut self) {
+        if !self.dl.is_null() {
+            unsafe { libc::dlclose(self.dl) };
+            self.dl = ptr::null_mut();
+        }
+    }
+}
+
+struct OwnedVenusBlob {
+    host_ctx_id: u32,
+    blob: VenusBlob,
+}
+
+/// Live `libvenus_transport.so` client driving `CAPSET_VENUS` for VirtIO-GPU.
+pub struct DynVenusBackend {
+    fns: VenusFns,
+    client: *mut c_void,
+    capset_version: u32,
+    capset_data: Vec<u8>,
+    /// Maps guest VirtIO-GPU `ctx_id` -> host `venus_client` `ctx_id`.
+    ctx_map: HashMap<u32, u32>,
+    /// Maps guest VirtIO-GPU `resource_id` -> owned host `VenusBlob`.
+    blob_map: HashMap<u32, OwnedVenusBlob>,
+}
+
+// SAFETY: `DynVenusBackend` is owned exclusively by the VirtIO-GPU worker thread.
+unsafe impl Send for DynVenusBackend {}
+
+impl DynVenusBackend {
+    /// Attempt to load `libvenus_transport.so`, connect to `gpu_microvm`, verify
+    /// `VENUS_FEAT_VIRGL_VENUS`, and fetch the `CAPSET_VENUS` capability payload.
+    pub fn try_connect() -> Result<Box<dyn VenusBackend>, String> {
+        let lib_candidates = [
+            "libvenus_transport.so",
+            "/boot/system/lib/libvenus_transport.so",
+        ];
+        let mut dl: *mut c_void = ptr::null_mut();
+        for lib in lib_candidates {
+            if let Ok(c) = CString::new(lib) {
+                let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+                if !h.is_null() {
+                    dl = h;
+                    break;
+                }
+            }
+        }
+        if dl.is_null() {
+            return Err("libvenus_transport.so not found".into());
+        }
+
+        unsafe fn load<T>(dl: *mut c_void, name: &CStr) -> Result<T, String> {
+            let p = unsafe { libc::dlsym(dl, name.as_ptr()) };
+            if p.is_null() {
+                return Err(format!("missing symbol '{}'", name.to_string_lossy()));
+            }
+            Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
+        }
+
+        let loaded = unsafe {
+            (|| -> Result<(FnConnect, FnInfo, VenusFns), String> {
+                let connect: FnConnect = load(dl, c"venus_client_connect")?;
+                let info: FnInfo = load(dl, c"venus_client_info")?;
+                let fns = VenusFns {
+                    dl,
+                    disconnect: load(dl, c"venus_client_disconnect")?,
+                    get_capset: load(dl, c"venus_client_get_capset")?,
+                    ctx_create: load(dl, c"venus_client_ctx_create")?,
+                    ctx_destroy: load(dl, c"venus_client_ctx_destroy")?,
+                    blob_create: load(dl, c"venus_client_blob_create")?,
+                    blob_destroy: load(dl, c"venus_client_blob_destroy")?,
+                    submit_cs: load(dl, c"venus_client_submit_cs")?,
+                };
+                Ok((connect, info, fns))
+            })()
+        };
+        let (connect, info, fns) = match loaded {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { libc::dlclose(dl) };
+                return Err(e);
+            }
+        };
+
+        let mut sock_candidates: Vec<String> = Vec::new();
+        if let Ok(env_sock) = std::env::var("RENKU_VENUS_SOCKET")
+            && !env_sock.is_empty()
+        {
+            sock_candidates.push(env_sock);
+        }
+        for s in ["/var/run/venus/renku-venus.sock", "/tmp/renku-venus.sock"] {
+            if !sock_candidates.iter().any(|c| c == s) {
+                sock_candidates.push(s.to_string());
+            }
+        }
+
+        let mut client: *mut c_void = ptr::null_mut();
+        for sock in &sock_candidates {
+            if !std::path::Path::new(sock).exists() {
+                continue;
+            }
+            let Ok(csock) = CString::new(sock.as_str()) else {
+                continue;
+            };
+            let mut c: *mut c_void = ptr::null_mut();
+            let rc = unsafe { connect(csock.as_ptr(), c"vmm-virtio-gpu".as_ptr(), &mut c) };
+            if rc == 0 && !c.is_null() {
+                client = c;
+                break;
+            }
+        }
+        if client.is_null() {
+            return Err("venus_client_connect failed (gpu_microvm unreachable)".into());
+        }
+
+        let hello = unsafe { info(client) };
+        let features = if !hello.is_null() {
+            unsafe { (*hello).server_features }
+        } else {
+            0
+        };
+        if (features & VENUS_FEAT_VIRGL_VENUS) == 0 {
+            unsafe { (fns.disconnect)(client) };
+            return Err("gpu_microvm does not advertise VENUS_FEAT_VIRGL_VENUS".into());
+        }
+
+        let mut capset: VenusRspGetCapset = unsafe { std::mem::zeroed() };
+        let rc = unsafe { (fns.get_capset)(client, VIRTIO_GPU_CAPSET_VENUS, 0, &mut capset) };
+        if rc != 0 || capset.data_size == 0 || (capset.data_size as usize) > VENUS_CAPSET_MAX_DATA {
+            unsafe { (fns.disconnect)(client) };
+            return Err(format!(
+                "venus_client_get_capset(VENUS) failed (rc={rc}, size={})",
+                capset.data_size
+            ));
+        }
+
+        let capset_data = capset.data[..capset.data_size as usize].to_vec();
+        log::info!(
+            "VirtIO-GPU Venus: connected to gpu_microvm (CAPSET_VENUS v{}, {} bytes)",
+            capset.capset_version,
+            capset_data.len()
+        );
+        Ok(Box::new(Self {
+            fns,
+            client,
+            capset_version: capset.capset_version,
+            capset_data,
+            ctx_map: HashMap::new(),
+            blob_map: HashMap::new(),
+        }))
+    }
+}
+
+impl Drop for DynVenusBackend {
+    fn drop(&mut self) {
+        let blobs: Vec<OwnedVenusBlob> = self.blob_map.drain().map(|(_, b)| b).collect();
+        for mut b in blobs {
+            unsafe { (self.fns.blob_destroy)(self.client, b.host_ctx_id, &mut b.blob) };
+        }
+        let ctxs: Vec<u32> = self.ctx_map.drain().map(|(_, h)| h).collect();
+        for host_ctx in ctxs {
+            unsafe { (self.fns.ctx_destroy)(self.client, host_ctx) };
+        }
+        if !self.client.is_null() {
+            unsafe { (self.fns.disconnect)(self.client) };
+            self.client = ptr::null_mut();
+        }
+    }
+}
+
+impl VenusBackend for DynVenusBackend {
+    fn get_capset_info(&mut self) -> (u32, u32) {
+        (self.capset_version, self.capset_data.len() as u32)
+    }
+
+    fn fill_caps(&mut self, _version: u32, out: &mut [u8]) {
+        let n = out.len().min(self.capset_data.len());
+        out[..n].copy_from_slice(&self.capset_data[..n]);
+    }
+
+    fn ctx_create(&mut self, guest_ctx_id: u32, name: &[u8]) -> Result<(), i32> {
+        let clean: Vec<u8> = name
+            .iter()
+            .copied()
+            .take_while(|&b| b != 0)
+            .take(63)
+            .collect();
+        let cname = CString::new(clean).unwrap_or_else(|_| CString::new("rsl-venus").unwrap());
+        let mut host_ctx_id = 0u32;
+        let rc = unsafe {
+            (self.fns.ctx_create)(
+                self.client,
+                VIRTIO_GPU_CAPSET_VENUS,
+                cname.as_ptr(),
+                &mut host_ctx_id,
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        self.ctx_map.insert(guest_ctx_id, host_ctx_id);
+        Ok(())
+    }
+
+    fn ctx_destroy(&mut self, guest_ctx_id: u32) {
+        if let Some(host_ctx_id) = self.ctx_map.remove(&guest_ctx_id) {
+            unsafe { (self.fns.ctx_destroy)(self.client, host_ctx_id) };
+        }
+    }
+
+    fn blob_create(
+        &mut self,
+        guest_ctx_id: u32,
+        guest_res_id: u32,
+        blob_mem: u32,
+        blob_flags: u32,
+        blob_id: u64,
+        size: u64,
+    ) -> Result<VenusBlobMapping, i32> {
+        let Some(&host_ctx_id) = self.ctx_map.get(&guest_ctx_id) else {
+            return Err(-2);
+        };
+        let mut blob = VenusBlob {
+            resource_id: 0,
+            shm_offset: 0,
+            size: 0,
+            host_ptr: ptr::null_mut(),
+        };
+        let rc = unsafe {
+            (self.fns.blob_create)(
+                self.client,
+                host_ctx_id,
+                blob_mem,
+                blob_flags,
+                blob_id,
+                size,
+                &mut blob,
+            )
+        };
+        if rc != 0 || blob.host_ptr.is_null() || blob.size < size {
+            if blob.resource_id != 0 {
+                unsafe { (self.fns.blob_destroy)(self.client, host_ctx_id, &mut blob) };
+            }
+            return Err(if rc != 0 { rc } else { -12 });
+        }
+        let mapping = VenusBlobMapping {
+            host_ptr: blob.host_ptr as usize,
+            size: blob.size as usize,
+            map_info: 1, // VIRTIO_GPU_MAP_CACHE_CACHED
+        };
+        self.blob_map
+            .insert(guest_res_id, OwnedVenusBlob { host_ctx_id, blob });
+        Ok(mapping)
+    }
+
+    fn blob_destroy(&mut self, guest_res_id: u32) {
+        if let Some(mut owned) = self.blob_map.remove(&guest_res_id) {
+            unsafe { (self.fns.blob_destroy)(self.client, owned.host_ctx_id, &mut owned.blob) };
+        }
+    }
+
+    fn submit_cs(&mut self, guest_ctx_id: u32, cmd: &[u8], wait_reply: bool) -> Result<(), i32> {
+        let Some(&host_ctx_id) = self.ctx_map.get(&guest_ctx_id) else {
+            return Err(-2);
+        };
+        if cmd.len() > VENUS_MAX_INLINE_CS {
+            return Err(-22);
+        }
+        let mut fence_id = 0u64;
+        let rc = unsafe {
+            (self.fns.submit_cs)(
+                self.client,
+                host_ctx_id,
+                ptr::null(),
+                0,
+                cmd.as_ptr() as *const c_void,
+                cmd.len() as u32,
+                0,
+                wait_reply,
+                &mut fence_id,
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_venus_shm_bar2_layout_is_aligned_and_non_overlapping() {
+        const {
+            assert!(VIRTIO_GPU_SHM_BAR2_SIZE.is_power_of_two());
+            assert!(VIRTIO_GPU_SHM_BAR2_GPA.is_multiple_of(VIRTIO_GPU_SHM_BAR2_SIZE));
+            // Must not overlap IVSHMEM (0xE400_0000..0xE600_0000) or IOAPIC (0xFEC0_0000).
+            assert!(VIRTIO_GPU_SHM_BAR2_GPA >= 0xE600_0000);
+            assert!(VIRTIO_GPU_SHM_BAR2_GPA + VIRTIO_GPU_SHM_BAR2_SIZE <= 0xFEC0_0000);
+        }
+    }
+}

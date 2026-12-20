@@ -28,6 +28,7 @@ const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 mod console_test;
 pub mod cidata;
 pub mod fs_confinement;
+pub mod venus;
 pub mod fuse_proto;
 pub mod msix;
 pub mod net_backend;

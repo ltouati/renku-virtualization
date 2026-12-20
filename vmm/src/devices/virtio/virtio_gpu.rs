@@ -22,6 +22,10 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
 use crate::devices::virtio::msix::MsixConfig;
+use crate::devices::virtio::venus::{
+    DynVenusBackend, HostBlobMapper, VIRTIO_GPU_CAPSET_VENUS, VIRTIO_GPU_SHM_BAR2_GPA,
+    VIRTIO_GPU_SHM_BAR2_SIZE, VenusBackend,
+};
 use crate::devices::virtio::virgl::{
     DynVirglBackend, PIPE_TEXTURE_2D, VIRGL_CAPSET_VIRGL, VIRGL_CAPSET_VIRGL2,
     VIRGL_RES_BIND_SAMPLER_VIEW, VirglBackend, VirglBox, VirglResourceCreateArgs,
@@ -37,6 +41,8 @@ const GPU_QUEUE_SIZE: u16 = 256;
 
 // VirtIO GPU feature bits
 pub const VIRTIO_GPU_F_VIRGL: u32 = 0;
+pub const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
+pub const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
 pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
 
 // VirtIO GPU 2D & 3D control commands (include/uapi/linux/virtio_gpu.h)
@@ -50,8 +56,10 @@ pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 pub const VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
 pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
 pub const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010F;
+pub const VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: u32 = 0x0110;
 
-// 3D (VirGL) commands
+// 3D (VirGL / Venus) commands
 pub const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
 pub const VIRTIO_GPU_CMD_CTX_DESTROY: u32 = 0x0201;
 pub const VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
@@ -60,12 +68,15 @@ pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
 pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
 pub const VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
 pub const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207;
+pub const VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
+pub const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
 
 // VirtIO GPU response codes
 pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
 pub const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
+pub const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1105;
 pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
@@ -88,6 +99,8 @@ const MAX_RESOURCE_LEVELS: u32 = 16;
 const MAX_RESOURCE_SAMPLES: u32 = 16;
 const MAX_RESOURCES: usize = 4096;
 const MAX_TOTAL_RESOURCE_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_BLOB_SIZE: u64 = 64 * 1024 * 1024;
+const BLOB_PAGE_SIZE: u64 = 4096;
 const MAX_CAPSET_BYTES: usize = 64 * 1024;
 const MAX_CONTEXTS: usize = 256;
 const MAX_BACKING_ENTRIES: usize = 16_384;
@@ -123,6 +136,15 @@ struct GpuResource2d {
     backing: Vec<BackingEntry>,
 }
 
+struct GpuBlobResource {
+    ctx_id: u32,
+    size: u64,
+    host_ptr: usize,
+    map_info: u32,
+    /// Offset inside the host-visible PCI BAR2 while mapped into guest EPT/NPT.
+    mapped_offset: Option<u64>,
+}
+
 struct SharedState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
@@ -134,17 +156,23 @@ struct SharedState<B: HypervisorBackend> {
     display_width: u32,
     display_height: u32,
     resources: HashMap<u32, GpuResource2d>,
+    blobs: HashMap<u32, GpuBlobResource>,
     total_resource_bytes: usize,
     contexts: HashSet<u32>,
+    venus_contexts: HashSet<u32>,
     scanout_resource_id: Option<u32>,
     flush_cb: Option<ScanoutFlushCallback>,
     virgl_enabled: bool,
+    venus_enabled: bool,
+    blob_mapper: Option<Arc<dyn HostBlobMapper>>,
+    shm_bar2_base: u64,
+    shm_bar2_size: u64,
     pending_ctrl: bool,
     pending_cursor: bool,
     pending_reset: bool,
 }
 
-/// Modern VirtIO 1.0 GPU 2D/3D (VirGL) device.
+/// Modern VirtIO 1.0 GPU 2D/3D (VirGL + Venus) device.
 pub struct VirtioGpuDevice<B: HypervisorBackend + 'static> {
     state: Arc<Mutex<SharedState<B>>>,
     cvar: Arc<Condvar>,
@@ -152,6 +180,8 @@ pub struct VirtioGpuDevice<B: HypervisorBackend + 'static> {
     worker: Option<JoinHandle<()>>,
     /// Used only in synchronous test mode (`new_with_backend`).
     inline_virgl: Mutex<Option<Box<dyn VirglBackend>>>,
+    /// Used only in synchronous test mode (`new_with_venus_backend`).
+    inline_venus: Mutex<Option<Box<dyn VenusBackend>>>,
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> u32 {
@@ -333,15 +363,16 @@ fn backing_to_iovecs(mem: &GuestMemoryMmap, entries: &[BackingEntry]) -> Option<
 impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
     /// Create a 2D-only VirtIO GPU device (synchronous, no background worker).
     pub fn new(display_width: u32, display_height: u32) -> anyhow::Result<Self> {
-        Self::new_internal(display_width, display_height, false, None)
+        Self::new_internal(display_width, display_height, false, false, None, None)
     }
 
     /// Create a VirtIO GPU device that attempts to initialize 3D VirGL (`libvirglrenderer.so`)
-    /// on a dedicated GPU worker thread (preserving EGL thread affinity), falling back cleanly
-    /// to 2D-only mode if `libvirglrenderer.so` is unavailable.
+    /// and/or native Venus (`libvenus_transport.so`, `CAPSET_VENUS`) on a dedicated GPU worker
+    /// thread (preserving EGL thread affinity), falling back cleanly to 2D-only mode if
+    /// neither is available.
     pub fn new_with_virgl(display_width: u32, display_height: u32) -> anyhow::Result<Self> {
-        let mut dev = Self::new_internal(display_width, display_height, false, None)?;
-        let (tx, rx) = mpsc::channel::<bool>();
+        let mut dev = Self::new_internal(display_width, display_height, false, false, None, None)?;
+        let (tx, rx) = mpsc::channel::<(bool, bool)>();
         let state = Arc::clone(&dev.state);
         let cvar = Arc::clone(&dev.cvar);
         let stop = Arc::clone(&dev.stop);
@@ -350,26 +381,38 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             .spawn(move || {
                 let mut virgl: Option<Box<dyn VirglBackend>> =
                     match DynVirglBackend::try_load_and_init() {
-                        Ok(b) => {
-                            let _ = tx.send(true);
-                            Some(Box::new(b))
-                        }
+                        Ok(b) => Some(Box::new(b)),
                         Err(e) => {
-                            log::info!("VirtIO-GPU: 3D VirGL disabled ({e}), running 2D-only");
-                            let _ = tx.send(false);
+                            log::info!("VirtIO-GPU: 3D VirGL disabled ({e})");
                             None
                         }
                     };
-                Self::worker_loop(state, cvar, stop, &mut virgl);
+                let mut venus: Option<Box<dyn VenusBackend>> = match DynVenusBackend::try_connect() {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        log::info!("VirtIO-GPU: CAPSET_VENUS disabled ({e})");
+                        None
+                    }
+                };
+                let _ = tx.send((virgl.is_some(), venus.is_some()));
+                Self::worker_loop(state, cvar, stop, &mut virgl, &mut venus);
             })
             .map_err(|e| anyhow::anyhow!("Failed to spawn VirtIO-GPU worker thread: {e}"))?;
 
-        let virgl_ok = rx.recv().unwrap_or(false);
-        if virgl_ok {
+        let (virgl_ok, venus_ok) = rx.recv().unwrap_or((false, false));
+        {
             let mut guard = dev.state.lock().expect("Poisoned gpu lock");
-            guard.virgl_enabled = true;
-            guard.config.device_features |= 1u64 << VIRTIO_GPU_F_VIRGL;
-            guard.config.config_space[12..16].copy_from_slice(&2u32.to_le_bytes()); // num_capsets = 2
+            guard.virgl_enabled = virgl_ok;
+            guard.venus_enabled = venus_ok;
+            if virgl_ok || venus_ok {
+                guard.config.device_features |= 1u64 << VIRTIO_GPU_F_VIRGL;
+            }
+            if venus_ok {
+                guard.config.device_features |=
+                    (1u64 << VIRTIO_GPU_F_RESOURCE_BLOB) | (1u64 << VIRTIO_GPU_F_CONTEXT_INIT);
+            }
+            let num_capsets: u32 = (if virgl_ok { 2 } else { 0 }) + (if venus_ok { 1 } else { 0 });
+            guard.config.config_space[12..16].copy_from_slice(&num_capsets.to_le_bytes());
         }
         dev.worker = Some(handle);
         Ok(dev)
@@ -381,14 +424,28 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
         display_height: u32,
         backend: Box<dyn VirglBackend>,
     ) -> anyhow::Result<Self> {
-        Self::new_internal(display_width, display_height, true, Some(backend))
+        Self::new_internal(display_width, display_height, true, false, Some(backend), None)
+    }
+
+    /// Create a VirtIO GPU device backed by an injected `VenusBackend` and optional
+    /// `VirglBackend` (used in unit tests).
+    pub fn new_with_venus_backend(
+        display_width: u32,
+        display_height: u32,
+        virgl: Option<Box<dyn VirglBackend>>,
+        venus: Box<dyn VenusBackend>,
+    ) -> anyhow::Result<Self> {
+        let virgl_en = virgl.is_some();
+        Self::new_internal(display_width, display_height, virgl_en, true, virgl, Some(venus))
     }
 
     fn new_internal(
         display_width: u32,
         display_height: u32,
         virgl_enabled: bool,
+        venus_enabled: bool,
         inline_virgl: Option<Box<dyn VirglBackend>>,
+        inline_venus: Option<Box<dyn VenusBackend>>,
     ) -> anyhow::Result<Self> {
         let w = display_width.clamp(320, MAX_RESOURCE_DIM);
         let h = display_height.clamp(240, MAX_RESOURCE_DIM);
@@ -400,14 +457,19 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
         ];
 
         let mut device_features = 1u64 << VIRTIO_F_VERSION_1;
-        if virgl_enabled {
+        if virgl_enabled || venus_enabled {
             device_features |= 1u64 << VIRTIO_GPU_F_VIRGL;
+        }
+        if venus_enabled {
+            device_features |=
+                (1u64 << VIRTIO_GPU_F_RESOURCE_BLOB) | (1u64 << VIRTIO_GPU_F_CONTEXT_INIT);
         }
 
         // struct virtio_gpu_config { __le32 events_read; __le32 events_clear; __le32 num_scanouts; __le32 num_capsets; }
         let mut config_space = vec![0u8; 16];
         config_space[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts = 1
-        let num_capsets: u32 = if virgl_enabled { 2 } else { 0 };
+        let num_capsets: u32 =
+            (if virgl_enabled { 2 } else { 0 }) + (if venus_enabled { 1 } else { 0 });
         config_space[12..16].copy_from_slice(&num_capsets.to_le_bytes());
 
         let state = SharedState {
@@ -421,11 +483,17 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             display_width: w,
             display_height: h,
             resources: HashMap::new(),
+            blobs: HashMap::new(),
             total_resource_bytes: 0,
             contexts: HashSet::new(),
+            venus_contexts: HashSet::new(),
             scanout_resource_id: None,
             flush_cb: None,
             virgl_enabled,
+            venus_enabled,
+            blob_mapper: None,
+            shm_bar2_base: VIRTIO_GPU_SHM_BAR2_GPA,
+            shm_bar2_size: VIRTIO_GPU_SHM_BAR2_SIZE,
             pending_ctrl: false,
             pending_cursor: false,
             pending_reset: false,
@@ -437,6 +505,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
             inline_virgl: Mutex::new(inline_virgl),
+            inline_venus: Mutex::new(inline_venus),
         })
     }
 
@@ -444,11 +513,63 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
         self.state.lock().expect("Poisoned gpu lock").virgl_enabled
     }
 
+    pub fn is_venus_enabled(&self) -> bool {
+        self.state.lock().expect("Poisoned gpu lock").venus_enabled
+    }
+
+    /// Attach a host-visible blob mapper and PCI BAR2 GPA window for `RESOURCE_MAP_BLOB`.
+    pub fn set_blob_mapper(&mut self, mapper: Arc<dyn HostBlobMapper>, bar2_base: u64, bar2_size: u64) {
+        let mut guard = self.state.lock().expect("Poisoned gpu lock");
+        guard.blob_mapper = Some(mapper);
+        guard.shm_bar2_base = bar2_base;
+        guard.shm_bar2_size = bar2_size;
+    }
+
+    fn unmap_and_clear_all(
+        guard: &mut SharedState<B>,
+        virgl: &mut Option<Box<dyn VirglBackend>>,
+        venus: &mut Option<Box<dyn VenusBackend>>,
+    ) {
+        // Always unmap guest EPT/NPT blob mappings BEFORE destroying host Venus blobs.
+        let bar2_base = guard.shm_bar2_base;
+        let mapper = guard.blob_mapper.clone();
+        for (res_id, blob) in guard.blobs.drain() {
+            if let (Some(off), Some(m)) = (blob.mapped_offset, mapper.as_ref())
+                && let Some(gpa) = bar2_base.checked_add(off)
+            {
+                let _ = unsafe { m.unmap_blob(blob.host_ptr, gpa, blob.size as usize) };
+            }
+            if let Some(vn) = venus.as_deref_mut() {
+                vn.blob_destroy(res_id);
+            }
+        }
+        if let Some(vn) = venus.as_deref_mut() {
+            for ctx_id in guard.venus_contexts.drain() {
+                vn.ctx_destroy(ctx_id);
+            }
+        } else {
+            guard.venus_contexts.clear();
+        }
+        if let Some(v) = virgl.as_deref_mut() {
+            for &res_id in guard.resources.keys() {
+                v.resource_unref(res_id);
+            }
+            for &ctx_id in &guard.contexts {
+                v.context_destroy(ctx_id);
+            }
+        }
+        guard.resources.clear();
+        guard.total_resource_bytes = 0;
+        guard.contexts.clear();
+        guard.scanout_resource_id = None;
+    }
+
     fn worker_loop(
         state: Arc<Mutex<SharedState<B>>>,
         cvar: Arc<Condvar>,
         stop: Arc<AtomicBool>,
         virgl: &mut Option<Box<dyn VirglBackend>>,
+        venus: &mut Option<Box<dyn VenusBackend>>,
     ) {
         while !stop.load(Ordering::Acquire) {
             let (do_ctrl, do_cursor, do_reset) = {
@@ -483,25 +604,18 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     Ok(g) => g,
                     Err(_) => break,
                 };
-                if let Some(v) = virgl.as_deref_mut() {
-                    for &res_id in guard.resources.keys() {
-                        v.resource_unref(res_id);
-                    }
-                    for &ctx_id in &guard.contexts {
-                        v.context_destroy(ctx_id);
-                    }
-                }
-                guard.resources.clear();
-                guard.total_resource_bytes = 0;
-                guard.contexts.clear();
-                guard.scanout_resource_id = None;
+                Self::unmap_and_clear_all(&mut guard, virgl, venus);
             }
             if do_ctrl {
-                Self::process_controlq_with(&state, virgl);
+                Self::process_controlq_with(&state, virgl, venus);
             }
             if do_cursor {
                 Self::process_cursorq_with(&state);
             }
+        }
+        // Unmap any remaining guest EPT/NPT blob mappings before `venus` is dropped.
+        if let Ok(mut guard) = state.lock() {
+            Self::unmap_and_clear_all(&mut guard, virgl, venus);
         }
     }
 
@@ -528,11 +642,22 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
         self.state.lock().expect("Poisoned gpu lock").msix = Some(msix);
     }
 
+    #[cfg(test)]
     fn handle_ctrl_cmd(
         state: &mut SharedState<B>,
         mem: &GuestMemoryMmap,
         req: &[u8],
+        virgl: Option<&mut (dyn VirglBackend + 'static)>,
+    ) -> Vec<u8> {
+        Self::handle_ctrl_cmd_with_venus(state, mem, req, virgl, None)
+    }
+
+    fn handle_ctrl_cmd_with_venus(
+        state: &mut SharedState<B>,
+        mem: &GuestMemoryMmap,
+        req: &[u8],
         mut virgl: Option<&mut (dyn VirglBackend + 'static)>,
+        mut venus: Option<&mut (dyn VenusBackend + 'static)>,
     ) -> Vec<u8> {
         if req.len() < CTRL_HDR_SIZE {
             return encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, 0, 0, 0).to_vec();
@@ -681,7 +806,19 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     .to_vec();
                 }
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE);
-                if let Some(v) = virgl.as_deref_mut() {
+                if let Some(blob) = state.blobs.remove(&res_id) {
+                    if let (Some(off), Some(m)) = (blob.mapped_offset, state.blob_mapper.as_ref())
+                        && let Some(gpa) = state.shm_bar2_base.checked_add(off)
+                    {
+                        let _ = unsafe { m.unmap_blob(blob.host_ptr, gpa, blob.size as usize) };
+                    }
+                    if let Some(vn) = venus.as_deref_mut() {
+                        vn.blob_destroy(res_id);
+                    }
+                    state.total_resource_bytes = state
+                        .total_resource_bytes
+                        .saturating_sub(blob.size as usize);
+                } else if let Some(v) = virgl.as_deref_mut() {
                     v.resource_unref(res_id);
                     if let Some(removed) = state.resources.remove(&res_id) {
                         state.total_resource_bytes = state
@@ -956,7 +1093,15 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                let Some(v) = virgl.as_deref_mut() else {
+                let mut capsets: Vec<u32> = Vec::with_capacity(3);
+                if virgl.is_some() {
+                    capsets.push(VIRGL_CAPSET_VIRGL);
+                    capsets.push(VIRGL_CAPSET_VIRGL2);
+                }
+                if venus.is_some() {
+                    capsets.push(VIRTIO_GPU_CAPSET_VENUS);
+                }
+                if capsets.is_empty() {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_UNSPEC,
                         flags,
@@ -964,22 +1109,26 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                         ctx_id,
                     )
                     .to_vec();
+                }
+                let idx = read_u32_le(req, CTRL_HDR_SIZE) as usize;
+                let Some(&capset_id) = capsets.get(idx) else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
                 };
-                let idx = read_u32_le(req, CTRL_HDR_SIZE);
-                let capset_id = match idx {
-                    0 => VIRGL_CAPSET_VIRGL,
-                    1 => VIRGL_CAPSET_VIRGL2,
-                    _ => {
-                        return encode_ctrl_hdr(
-                            VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
-                            flags,
-                            fence_id,
-                            ctx_id,
-                        )
-                        .to_vec();
-                    }
+                let (max_ver, max_size) = if capset_id == VIRTIO_GPU_CAPSET_VENUS {
+                    venus
+                        .as_deref_mut()
+                        .map_or((0, 0), |vn| vn.get_capset_info())
+                } else {
+                    virgl
+                        .as_deref_mut()
+                        .map_or((0, 0), |v| v.get_capset_info(capset_id))
                 };
-                let (max_ver, max_size) = v.get_capset_info(capset_id);
                 let mut resp = vec![0u8; CTRL_HDR_SIZE + 16];
                 resp[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
                     VIRTIO_GPU_RESP_OK_CAPSET_INFO,
@@ -1003,27 +1152,43 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                let Some(v) = virgl.as_deref_mut() else {
-                    return encode_ctrl_hdr(
-                        VIRTIO_GPU_RESP_ERR_UNSPEC,
-                        flags,
-                        fence_id,
-                        ctx_id,
-                    )
-                    .to_vec();
-                };
                 let capset_id = read_u32_le(req, CTRL_HDR_SIZE);
-                if !matches!(capset_id, VIRGL_CAPSET_VIRGL | VIRGL_CAPSET_VIRGL2) {
-                    return encode_ctrl_hdr(
-                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
-                        flags,
-                        fence_id,
-                        ctx_id,
-                    )
-                    .to_vec();
-                }
                 let capset_ver = read_u32_le(req, CTRL_HDR_SIZE + 4);
-                let (_, max_size) = v.get_capset_info(capset_id);
+                let max_size = match capset_id {
+                    VIRGL_CAPSET_VIRGL | VIRGL_CAPSET_VIRGL2 => {
+                        let Some(v) = virgl.as_deref_mut() else {
+                            return encode_ctrl_hdr(
+                                VIRTIO_GPU_RESP_ERR_UNSPEC,
+                                flags,
+                                fence_id,
+                                ctx_id,
+                            )
+                            .to_vec();
+                        };
+                        v.get_capset_info(capset_id).1
+                    }
+                    VIRTIO_GPU_CAPSET_VENUS => {
+                        let Some(vn) = venus.as_deref_mut() else {
+                            return encode_ctrl_hdr(
+                                VIRTIO_GPU_RESP_ERR_UNSPEC,
+                                flags,
+                                fence_id,
+                                ctx_id,
+                            )
+                            .to_vec();
+                        };
+                        vn.get_capset_info().1
+                    }
+                    _ => {
+                        return encode_ctrl_hdr(
+                            VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                            flags,
+                            fence_id,
+                            ctx_id,
+                        )
+                        .to_vec();
+                    }
+                };
                 let cap_len = max_size as usize;
                 if cap_len > MAX_CAPSET_BYTES {
                     return encode_ctrl_hdr(
@@ -1042,9 +1207,309 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     ctx_id,
                 ));
                 if cap_len > 0 {
-                    v.fill_caps(capset_id, capset_ver, &mut resp[CTRL_HDR_SIZE..]);
+                    if capset_id == VIRTIO_GPU_CAPSET_VENUS {
+                        if let Some(vn) = venus.as_deref_mut() {
+                            vn.fill_caps(capset_ver, &mut resp[CTRL_HDR_SIZE..]);
+                        }
+                    } else if let Some(v) = virgl.as_deref_mut() {
+                        v.fill_caps(capset_id, capset_ver, &mut resp[CTRL_HDR_SIZE..]);
+                    }
                 }
                 resp
+            }
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB => {
+                // hdr(24) + res_id(4) + blob_mem(4) + blob_flags(4) + nr_entries(4) + blob_id(8) + size(8) = 56
+                if req.len() < CTRL_HDR_SIZE + 32 {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let Some(vn) = venus.as_deref_mut() else {
+                    return encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, flags, fence_id, ctx_id)
+                        .to_vec();
+                };
+                let res_id = read_u32_le(req, CTRL_HDR_SIZE);
+                let blob_mem = read_u32_le(req, CTRL_HDR_SIZE + 4);
+                let blob_flags = read_u32_le(req, CTRL_HDR_SIZE + 8);
+                let blob_id = read_u64_le(req, CTRL_HDR_SIZE + 16);
+                let size = read_u64_le(req, CTRL_HDR_SIZE + 24);
+                if res_id == 0
+                    || state.resources.contains_key(&res_id)
+                    || state.blobs.contains_key(&res_id)
+                {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                if !state.venus_contexts.contains(&ctx_id) {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                if size == 0 || size > MAX_BLOB_SIZE || !size.is_multiple_of(BLOB_PAGE_SIZE) {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                if state.resources.len() + state.blobs.len() >= MAX_RESOURCES {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let Ok(size_usize) = usize::try_from(size) else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                let Some(new_total) = state.total_resource_bytes.checked_add(size_usize) else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                if new_total > MAX_TOTAL_RESOURCE_BYTES {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let Ok(mapping) =
+                    vn.blob_create(ctx_id, res_id, blob_mem, blob_flags, blob_id, size)
+                else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                state.blobs.insert(
+                    res_id,
+                    GpuBlobResource {
+                        ctx_id,
+                        size,
+                        host_ptr: mapping.host_ptr,
+                        map_info: mapping.map_info,
+                        mapped_offset: None,
+                    },
+                );
+                state.total_resource_bytes = new_total;
+                encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
+            }
+            VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB => {
+                // hdr(24) + res_id(4) + padding(4) + offset(8) = 40
+                if req.len() < CTRL_HDR_SIZE + 16 {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let res_id = read_u32_le(req, CTRL_HDR_SIZE);
+                let offset = read_u64_le(req, CTRL_HDR_SIZE + 8);
+                let Some(mapper) = state.blob_mapper.clone() else {
+                    return encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, flags, fence_id, ctx_id)
+                        .to_vec();
+                };
+                let Some((blob_size, host_ptr, map_info, already_mapped)) = state
+                    .blobs
+                    .get(&res_id)
+                    .map(|b| (b.size, b.host_ptr, b.map_info, b.mapped_offset.is_some()))
+                else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                if already_mapped
+                    || host_ptr == 0
+                    || !(host_ptr as u64).is_multiple_of(BLOB_PAGE_SIZE)
+                    || !offset.is_multiple_of(BLOB_PAGE_SIZE)
+                    || !blob_size.is_multiple_of(BLOB_PAGE_SIZE)
+                {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let Some(end_off) = offset.checked_add(blob_size) else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                if end_off > state.shm_bar2_size {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let overlaps = state.blobs.values().any(|other| {
+                    if let Some(o_start) = other.mapped_offset {
+                        let o_end = o_start.saturating_add(other.size);
+                        offset < o_end && o_start < end_off
+                    } else {
+                        false
+                    }
+                });
+                if overlaps {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let Some(gpa) = state.shm_bar2_base.checked_add(offset) else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                if unsafe { mapper.map_blob(host_ptr, gpa, blob_size as usize) }.is_err() {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                if let Some(b) = state.blobs.get_mut(&res_id) {
+                    b.mapped_offset = Some(offset);
+                }
+                let mut resp = vec![0u8; CTRL_HDR_SIZE + 8];
+                resp[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+                    VIRTIO_GPU_RESP_OK_MAP_INFO,
+                    flags,
+                    fence_id,
+                    ctx_id,
+                ));
+                resp[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&map_info.to_le_bytes());
+                resp
+            }
+            VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB => {
+                if req.len() < CTRL_HDR_SIZE + 8 {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let res_id = read_u32_le(req, CTRL_HDR_SIZE);
+                let Some(blob) = state.blobs.get_mut(&res_id) else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                let Some(off) = blob.mapped_offset.take() else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                if let (Some(m), Some(gpa)) = (
+                    state.blob_mapper.as_ref(),
+                    state.shm_bar2_base.checked_add(off),
+                ) {
+                    let _ = unsafe { m.unmap_blob(blob.host_ptr, gpa, blob.size as usize) };
+                }
+                encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
+            }
+            VIRTIO_GPU_CMD_SET_SCANOUT_BLOB => {
+                // hdr(24) + rect(16) + scanout_id(4) + res_id(4) + width(4) + height(4) + format(4) + pad(4) + strides(16) + offsets(16) = 96
+                if req.len() < CTRL_HDR_SIZE + 72 {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                let scanout_id = read_u32_le(req, CTRL_HDR_SIZE + 16);
+                let res_id = read_u32_le(req, CTRL_HDR_SIZE + 20);
+                if scanout_id != 0 {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                if res_id == 0 {
+                    state.scanout_resource_id = None;
+                } else if state.blobs.contains_key(&res_id) || state.resources.contains_key(&res_id) {
+                    state.scanout_resource_id = Some(res_id);
+                } else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
+                encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
             }
             VIRTIO_GPU_CMD_CTX_CREATE => {
                 if req.len() < CTRL_HDR_SIZE + 72 {
@@ -1056,11 +1521,10 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                let Some(v) = virgl.as_deref_mut() else {
-                    return encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, flags, fence_id, ctx_id)
-                        .to_vec();
-                };
-                if ctx_id == 0 || state.contexts.contains(&ctx_id) {
+                if ctx_id == 0
+                    || state.contexts.contains(&ctx_id)
+                    || state.venus_contexts.contains(&ctx_id)
+                {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
                         flags,
@@ -1069,7 +1533,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                if state.contexts.len() >= MAX_CONTEXTS {
+                if state.contexts.len() + state.venus_contexts.len() >= MAX_CONTEXTS {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -1079,22 +1543,89 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     .to_vec();
                 }
                 let nlen = (read_u32_le(req, CTRL_HDR_SIZE) as usize).min(64);
+                let context_init = read_u32_le(req, CTRL_HDR_SIZE + 4);
+                let capset_id = context_init & 0xFF;
                 let name = &req[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 8 + nlen];
-                if v.context_create(ctx_id, name).is_err() {
-                    encode_ctrl_hdr(
-                        VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
-                        flags,
-                        fence_id,
-                        ctx_id,
-                    )
-                    .to_vec()
+                if capset_id == VIRTIO_GPU_CAPSET_VENUS {
+                    let Some(vn) = venus.as_deref_mut() else {
+                        return encode_ctrl_hdr(
+                            VIRTIO_GPU_RESP_ERR_UNSPEC,
+                            flags,
+                            fence_id,
+                            ctx_id,
+                        )
+                        .to_vec();
+                    };
+                    if vn.ctx_create(ctx_id, name).is_err() {
+                        encode_ctrl_hdr(
+                            VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
+                            flags,
+                            fence_id,
+                            ctx_id,
+                        )
+                        .to_vec()
+                    } else {
+                        state.venus_contexts.insert(ctx_id);
+                        encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
+                    }
                 } else {
-                    state.contexts.insert(ctx_id);
-                    encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
+                    let Some(v) = virgl.as_deref_mut() else {
+                        return encode_ctrl_hdr(
+                            VIRTIO_GPU_RESP_ERR_UNSPEC,
+                            flags,
+                            fence_id,
+                            ctx_id,
+                        )
+                        .to_vec();
+                    };
+                    if v.context_create(ctx_id, name).is_err() {
+                        encode_ctrl_hdr(
+                            VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
+                            flags,
+                            fence_id,
+                            ctx_id,
+                        )
+                        .to_vec()
+                    } else {
+                        state.contexts.insert(ctx_id);
+                        encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
+                    }
                 }
             }
             VIRTIO_GPU_CMD_CTX_DESTROY => {
-                if let Some(v) = virgl.as_deref_mut() {
+                if state.venus_contexts.remove(&ctx_id) {
+                    // Unmap and destroy any blobs still owned by this Venus context BEFORE
+                    // destroying the host context so no dangling EPT/NPT mappings remain.
+                    let owned_res_ids: Vec<u32> = state
+                        .blobs
+                        .iter()
+                        .filter_map(|(&rid, b)| (b.ctx_id == ctx_id).then_some(rid))
+                        .collect();
+                    for rid in owned_res_ids {
+                        if let Some(blob) = state.blobs.remove(&rid) {
+                            if let (Some(off), Some(m)) =
+                                (blob.mapped_offset, state.blob_mapper.as_ref())
+                                && let Some(gpa) = state.shm_bar2_base.checked_add(off)
+                            {
+                                let _ =
+                                    unsafe { m.unmap_blob(blob.host_ptr, gpa, blob.size as usize) };
+                            }
+                            if let Some(vn) = venus.as_deref_mut() {
+                                vn.blob_destroy(rid);
+                            }
+                            state.total_resource_bytes = state
+                                .total_resource_bytes
+                                .saturating_sub(blob.size as usize);
+                            if state.scanout_resource_id == Some(rid) {
+                                state.scanout_resource_id = None;
+                            }
+                        }
+                    }
+                    if let Some(vn) = venus.as_deref_mut() {
+                        vn.ctx_destroy(ctx_id);
+                    }
+                    encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
+                } else if let Some(v) = virgl.as_deref_mut() {
                     if !state.contexts.remove(&ctx_id) {
                         return encode_ctrl_hdr(
                             VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
@@ -1120,6 +1651,20 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
+                let res_id = read_u32_le(req, CTRL_HDR_SIZE);
+                if state.venus_contexts.contains(&ctx_id) {
+                    if state.blobs.contains_key(&res_id) {
+                        return encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id)
+                            .to_vec();
+                    }
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
                 let Some(v) = virgl.as_deref_mut() else {
                     return encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, flags, fence_id, ctx_id)
                         .to_vec();
@@ -1133,7 +1678,6 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                let res_id = read_u32_le(req, CTRL_HDR_SIZE);
                 if !state.resources.contains_key(&res_id) {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
@@ -1156,6 +1700,20 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
+                let res_id = read_u32_le(req, CTRL_HDR_SIZE);
+                if state.venus_contexts.contains(&ctx_id) {
+                    if state.blobs.contains_key(&res_id) {
+                        return encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id)
+                            .to_vec();
+                    }
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
                 let Some(v) = virgl.as_deref_mut() else {
                     return encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, flags, fence_id, ctx_id)
                         .to_vec();
@@ -1169,7 +1727,6 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                let res_id = read_u32_le(req, CTRL_HDR_SIZE);
                 if !state.resources.contains_key(&res_id) {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
@@ -1367,19 +1924,6 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                let Some(v) = virgl.as_deref_mut() else {
-                    return encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, flags, fence_id, ctx_id)
-                        .to_vec();
-                };
-                if !state.contexts.contains(&ctx_id) {
-                    return encode_ctrl_hdr(
-                        VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
-                        flags,
-                        fence_id,
-                        ctx_id,
-                    )
-                    .to_vec();
-                }
                 let size = read_u32_le(req, CTRL_HDR_SIZE) as usize;
                 let payload_off = CTRL_HDR_SIZE + 8;
                 let Some(payload_end) = payload_off.checked_add(size) else {
@@ -1400,6 +1944,45 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
+                if state.venus_contexts.contains(&ctx_id) {
+                    let Some(vn) = venus else {
+                        return encode_ctrl_hdr(
+                            VIRTIO_GPU_RESP_ERR_UNSPEC,
+                            flags,
+                            fence_id,
+                            ctx_id,
+                        )
+                        .to_vec();
+                    };
+                    let wait_reply = (flags & VIRTIO_GPU_FLAG_FENCE) != 0;
+                    if vn
+                        .submit_cs(ctx_id, &req[payload_off..payload_end], wait_reply)
+                        .is_err()
+                    {
+                        return encode_ctrl_hdr(
+                            VIRTIO_GPU_RESP_ERR_UNSPEC,
+                            flags,
+                            fence_id,
+                            ctx_id,
+                        )
+                        .to_vec();
+                    }
+                    return encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id)
+                        .to_vec();
+                }
+                let Some(v) = virgl.as_deref_mut() else {
+                    return encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, flags, fence_id, ctx_id)
+                        .to_vec();
+                };
+                if !state.contexts.contains(&ctx_id) {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                }
                 let mut words = Vec::with_capacity(size / 4);
                 for chunk in req[payload_off..payload_end].as_chunks::<4>().0 {
                     words.push(u32::from_le_bytes(*chunk));
@@ -1414,6 +1997,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
         };
 
         if (flags & VIRTIO_GPU_FLAG_FENCE) != 0
+            && !state.venus_contexts.contains(&ctx_id)
             && let Some(v) = virgl
         {
             let _ = v.create_fence(fence_id as u32, ctx_id);
@@ -1425,6 +2009,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
     fn process_controlq_with(
         state: &Arc<Mutex<SharedState<B>>>,
         virgl: &mut Option<Box<dyn VirglBackend>>,
+        venus: &mut Option<Box<dyn VenusBackend>>,
     ) {
         let mut guard = state.lock().expect("Poisoned gpu lock");
         let Some(mem) = guard.guest_mem.clone() else {
@@ -1451,7 +2036,13 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             let resp = if truncated {
                 encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, 0, 0, 0).to_vec()
             } else {
-                Self::handle_ctrl_cmd(&mut guard, &mem, &req, virgl.as_deref_mut())
+                Self::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &req,
+                    virgl.as_deref_mut(),
+                    venus.as_deref_mut(),
+                )
             };
             let written = write_writable(&mem, &writable, &resp);
             if let Some(q) = guard.config.queues.get_mut(GPU_CONTROL_Q) {
@@ -1528,6 +2119,12 @@ impl<B: HypervisorBackend + 'static> Drop for VirtioGpuDevice<B> {
         self.cvar.notify_all();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        } else if let (Ok(mut guard), Ok(mut iv), Ok(mut ivn)) = (
+            self.state.lock(),
+            self.inline_virgl.lock(),
+            self.inline_venus.lock(),
+        ) {
+            Self::unmap_and_clear_all(&mut guard, &mut iv, &mut ivn);
         }
     }
 }
@@ -1564,18 +2161,8 @@ impl<B: HypervisorBackend + 'static> VirtioDeviceActions for VirtioGpuDevice<B> 
         } else {
             let mut guard = self.state.lock().expect("Poisoned gpu lock");
             let mut iv = self.inline_virgl.lock().expect("Poisoned inline virgl lock");
-            if let Some(v) = iv.as_deref_mut() {
-                for &res_id in guard.resources.keys() {
-                    v.resource_unref(res_id);
-                }
-                for &ctx_id in &guard.contexts {
-                    v.context_destroy(ctx_id);
-                }
-            }
-            guard.resources.clear();
-            guard.total_resource_bytes = 0;
-            guard.contexts.clear();
-            guard.scanout_resource_id = None;
+            let mut ivn = self.inline_venus.lock().expect("Poisoned inline venus lock");
+            Self::unmap_and_clear_all(&mut guard, &mut iv, &mut ivn);
         }
         Ok(())
     }
@@ -1605,7 +2192,8 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioGpuDevice<B> {
             self.cvar.notify_one();
         } else if val as usize == GPU_CONTROL_Q {
             let mut iv = self.inline_virgl.lock().expect("Poisoned inline virgl lock");
-            Self::process_controlq_with(&self.state, &mut iv);
+            let mut ivn = self.inline_venus.lock().expect("Poisoned inline venus lock");
+            Self::process_controlq_with(&self.state, &mut iv, &mut ivn);
         } else if val as usize == GPU_CURSOR_Q {
             Self::process_cursorq_with(&self.state);
         }
@@ -2250,5 +2838,375 @@ mod tests {
         let resp = VirtioGpuDevice::handle_ctrl_cmd(&mut guard, &mem, &req, Some(&mut virgl_big));
         assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
         assert!(!virgl_big.ops.iter().any(|op| op.starts_with("fillcaps:")));
+    }
+
+    #[test]
+    fn test_virtio_gpu_venus_context_init_blob_map_and_cleanup() {
+        use crate::devices::virtio::venus::{HostBlobMapper, VenusBlobMapping};
+
+        #[derive(Default)]
+        struct MockMapper {
+            mapped: Mutex<Vec<(usize, u64, usize)>>,
+            unmapped: Mutex<Vec<(usize, u64, usize)>>,
+        }
+        impl HostBlobMapper for MockMapper {
+            unsafe fn map_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32> {
+                self.mapped.lock().unwrap().push((hva, gpa, size));
+                Ok(())
+            }
+            unsafe fn unmap_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32> {
+                self.unmapped.lock().unwrap().push((hva, gpa, size));
+                Ok(())
+            }
+        }
+
+        struct MockVenus {
+            ctxs: HashSet<u32>,
+            blobs: HashSet<u32>,
+            submitted: Vec<(u32, Vec<u8>, bool)>,
+            destroyed_blobs: Vec<u32>,
+        }
+        impl MockVenus {
+            fn new() -> Self {
+                Self {
+                    ctxs: HashSet::new(),
+                    blobs: HashSet::new(),
+                    submitted: Vec::new(),
+                    destroyed_blobs: Vec::new(),
+                }
+            }
+        }
+        impl VenusBackend for MockVenus {
+            fn get_capset_info(&mut self) -> (u32, u32) {
+                (0, 16)
+            }
+            fn fill_caps(&mut self, _version: u32, out: &mut [u8]) {
+                for (i, b) in out.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_add(0xA0);
+                }
+            }
+            fn ctx_create(&mut self, guest_ctx_id: u32, _name: &[u8]) -> Result<(), i32> {
+                self.ctxs.insert(guest_ctx_id);
+                Ok(())
+            }
+            fn ctx_destroy(&mut self, guest_ctx_id: u32) {
+                self.ctxs.remove(&guest_ctx_id);
+            }
+            fn blob_create(
+                &mut self,
+                guest_ctx_id: u32,
+                guest_res_id: u32,
+                _blob_mem: u32,
+                _blob_flags: u32,
+                _blob_id: u64,
+                size: u64,
+            ) -> Result<VenusBlobMapping, i32> {
+                if !self.ctxs.contains(&guest_ctx_id) {
+                    return Err(-2);
+                }
+                self.blobs.insert(guest_res_id);
+                Ok(VenusBlobMapping {
+                    host_ptr: 0x7000_0000 + (guest_res_id as usize) * 0x10000,
+                    size: size as usize,
+                    map_info: 1,
+                })
+            }
+            fn blob_destroy(&mut self, guest_res_id: u32) {
+                self.blobs.remove(&guest_res_id);
+                self.destroyed_blobs.push(guest_res_id);
+            }
+            fn submit_cs(
+                &mut self,
+                guest_ctx_id: u32,
+                cmd: &[u8],
+                wait_reply: bool,
+            ) -> Result<(), i32> {
+                if !self.ctxs.contains(&guest_ctx_id) {
+                    return Err(-2);
+                }
+                self.submitted.push((guest_ctx_id, cmd.to_vec(), wait_reply));
+                Ok(())
+            }
+        }
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap();
+        let mapper = Arc::new(MockMapper::default());
+        let mut dev = VirtioGpuDevice::<MockBackend>::new_with_venus_backend(
+            1280,
+            720,
+            None,
+            Box::new(MockVenus::new()),
+        )
+        .unwrap();
+        dev.set_memory(mem.clone());
+        dev.set_blob_mapper(mapper.clone(), VIRTIO_GPU_SHM_BAR2_GPA, VIRTIO_GPU_SHM_BAR2_SIZE);
+
+        // Verify feature bits & num_capsets = 1 (Venus-only)
+        dev.with_config(|cfg| {
+            assert_ne!(cfg.device_features & (1u64 << VIRTIO_GPU_F_VIRGL), 0);
+            assert_ne!(cfg.device_features & (1u64 << VIRTIO_GPU_F_RESOURCE_BLOB), 0);
+            assert_ne!(cfg.device_features & (1u64 << VIRTIO_GPU_F_CONTEXT_INIT), 0);
+            assert_eq!(read_u32_le(&cfg.config_space, 12), 1);
+        });
+
+        let mut guard = dev.state.lock().unwrap();
+        let mut venus = MockVenus::new();
+
+        // 1. GET_CAPSET_INFO(0) -> CAPSET_VENUS (4), version 0, size 16
+        let mut req = vec![0u8; CTRL_HDR_SIZE + 8];
+        req[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_GET_CAPSET_INFO,
+            0,
+            1,
+            0,
+        ));
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &req,
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_CAPSET_INFO);
+        assert_eq!(read_u32_le(&resp, CTRL_HDR_SIZE), VIRTIO_GPU_CAPSET_VENUS);
+        assert_eq!(read_u32_le(&resp, CTRL_HDR_SIZE + 8), 16);
+
+        // 2. GET_CAPSET(CAPSET_VENUS) -> 16 bytes
+        req[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_GET_CAPSET,
+            0,
+            2,
+            0,
+        ));
+        req[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4]
+            .copy_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &req,
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_CAPSET);
+        assert_eq!(resp.len(), CTRL_HDR_SIZE + 16);
+        assert_eq!(resp[CTRL_HDR_SIZE], 0xA0);
+
+        // 3. CTX_CREATE with context_init = CAPSET_VENUS (4)
+        let mut ctx_req = vec![0u8; CTRL_HDR_SIZE + 72];
+        ctx_req[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_CTX_CREATE,
+            0,
+            3,
+            7,
+        ));
+        ctx_req[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&5u32.to_le_bytes());
+        ctx_req[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8]
+            .copy_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+        ctx_req[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 13].copy_from_slice(b"venus");
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &ctx_req,
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // 4. RESOURCE_CREATE_BLOB (res=10, 64 KiB) + reject unaligned/oversized blobs
+        let make_blob_create = |res_id: u32, size: u64| {
+            let mut b = vec![0u8; CTRL_HDR_SIZE + 32];
+            b[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+                VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+                0,
+                4,
+                7,
+            ));
+            b[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&res_id.to_le_bytes());
+            b[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8].copy_from_slice(&2u32.to_le_bytes());
+            b[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 12].copy_from_slice(&1u32.to_le_bytes());
+            b[CTRL_HDR_SIZE + 16..CTRL_HDR_SIZE + 24].copy_from_slice(&1u64.to_le_bytes());
+            b[CTRL_HDR_SIZE + 24..CTRL_HDR_SIZE + 32].copy_from_slice(&size.to_le_bytes());
+            b
+        };
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &make_blob_create(10, 1234),
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+        );
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &make_blob_create(10, 65536),
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &make_blob_create(11, 65536),
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+
+        // 5. RESOURCE_MAP_BLOB at offset 0x10000 -> OK_MAP_INFO; overlap/OOB rejected
+        let make_map = |res_id: u32, off: u64| {
+            let mut m = vec![0u8; CTRL_HDR_SIZE + 16];
+            m[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+                VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+                0,
+                5,
+                7,
+            ));
+            m[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&res_id.to_le_bytes());
+            m[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 16].copy_from_slice(&off.to_le_bytes());
+            m
+        };
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &make_map(10, 0x10000),
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_MAP_INFO);
+        assert_eq!(read_u32_le(&resp, CTRL_HDR_SIZE), 1);
+        assert_eq!(
+            *mapper.mapped.lock().unwrap(),
+            vec![(0x7000_0000 + 10 * 0x10000, VIRTIO_GPU_SHM_BAR2_GPA + 0x10000, 65536)]
+        );
+        // Overlapping map on res 11 must fail
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &make_map(11, 0x18000),
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+        );
+        // Out-of-bounds offset must fail
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &make_map(11, VIRTIO_GPU_SHM_BAR2_SIZE),
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+        );
+
+        // 6. SUBMIT_3D on Venus context routes to VenusBackend::submit_cs
+        let mut sub = vec![0u8; CTRL_HDR_SIZE + 8 + 8];
+        sub[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_SUBMIT_3D,
+            VIRTIO_GPU_FLAG_FENCE,
+            6,
+            7,
+        ));
+        sub[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&8u32.to_le_bytes());
+        sub[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 16].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &sub,
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+        assert_eq!(venus.submitted.len(), 1);
+        assert_eq!(venus.submitted[0].0, 7);
+        assert!(venus.submitted[0].2);
+
+        // 7. RESOURCE_UNREF on mapped blob 10 automatically unmaps EPT/NPT and destroys blob
+        let mut unref = vec![0u8; CTRL_HDR_SIZE + 8];
+        unref[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_RESOURCE_UNREF,
+            0,
+            7,
+            7,
+        ));
+        unref[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &unref,
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+        assert_eq!(
+            *mapper.unmapped.lock().unwrap(),
+            vec![(0x7000_0000 + 10 * 0x10000, VIRTIO_GPU_SHM_BAR2_GPA + 0x10000, 65536)]
+        );
+        assert_eq!(venus.destroyed_blobs, vec![10]);
+
+        // 8. Map blob 11 then destroy Venus context 7 without unref -> auto-unmaps & destroys blob 11
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &make_map(11, 0x20000),
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_MAP_INFO
+        );
+        let ctx_destroy = encode_ctrl_hdr(VIRTIO_GPU_CMD_CTX_DESTROY, 0, 8, 7);
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &ctx_destroy,
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+        assert_eq!(mapper.unmapped.lock().unwrap().len(), 2);
+        assert_eq!(venus.destroyed_blobs, vec![10, 11]);
     }
 }
