@@ -1200,7 +1200,7 @@ mod tests {
             Box::new(|| {}),
             Some(msix),
         )
-        .with_shared_memory_bar2(shm_base, shm_size, 0);
+        .with_shared_memory_bar2(shm_base, shm_size, 1);
         let io_mgr = RwLock::new(IoManager::new());
 
         // Traverse PCI capability list from 0x34 and find SHARED_MEMORY_CFG (type 8)
@@ -1217,7 +1217,7 @@ mod tests {
                 assert_eq!(cap_len, 24);
                 let bar_id = pci.read_config(ptr + 4, 4);
                 assert_eq!(bar_id & 0xFF, 2); // BAR2
-                assert_eq!((bar_id >> 8) & 0xFF, 0); // shmid 0
+                assert_eq!((bar_id >> 8) & 0xFF, 1); // VIRTIO_GPU_SHM_ID_HOST_VISIBLE = 1
                 assert_eq!(pci.read_config(ptr + 8, 4), 0); // offset_lo
                 assert_eq!(pci.read_config(ptr + 12, 4), shm_size as u32); // length_lo
                 assert_eq!(pci.read_config(ptr + 16, 4), 0); // offset_hi

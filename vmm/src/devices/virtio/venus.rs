@@ -25,7 +25,9 @@ pub const VENUS_FEAT_VIRGL_VENUS: u32 = 1 << 0;
 /// IOAPIC (`0xFEC0_0000`), and LAPIC (`0xFEE0_0000`).
 pub const VIRTIO_GPU_SHM_BAR2_GPA: u64 = 0xE800_0000;
 pub const VIRTIO_GPU_SHM_BAR2_SIZE: u64 = 128 * 1024 * 1024;
-pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: u8 = 0;
+/// Matches `VIRTIO_GPU_SHM_ID_HOST_VISIBLE = 1` in `include/uapi/linux/virtio_gpu.h`
+/// (`0` is `VIRTIO_GPU_SHM_ID_UNDEFINED`).
+pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: u8 = 1;
 
 /// `NVMM_PROT_READ | NVMM_PROT_WRITE` (never `NVMM_PROT_EXEC` for GPU blob memory).
 const NVMM_PROT_RW: i32 = 0x1 | 0x2;

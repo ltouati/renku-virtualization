@@ -99,6 +99,9 @@ const MAX_RESOURCE_LEVELS: u32 = 16;
 const MAX_RESOURCE_SAMPLES: u32 = 16;
 const MAX_RESOURCES: usize = 4096;
 const MAX_TOTAL_RESOURCE_BYTES: usize = 1024 * 1024 * 1024;
+/// Tighter total resource cap when backed by `gpu_microvm` Venus (default 768 MiB microVM RAM)
+/// so a guest compositor cannot OOM-kill `virgl_render_server` inside `gpu_microvm`.
+const MAX_VENUS_RESOURCE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BLOB_SIZE: u64 = 64 * 1024 * 1024;
 const BLOB_PAGE_SIZE: u64 = 4096;
 const MAX_CAPSET_BYTES: usize = 64 * 1024;
@@ -158,6 +161,7 @@ struct SharedState<B: HypervisorBackend> {
     resources: HashMap<u32, GpuResource2d>,
     blobs: HashMap<u32, GpuBlobResource>,
     total_resource_bytes: usize,
+    resource_budget_bytes: usize,
     contexts: HashSet<u32>,
     venus_contexts: HashSet<u32>,
     scanout_resource_id: Option<u32>,
@@ -360,33 +364,42 @@ fn backing_to_iovecs(mem: &GuestMemoryMmap, entries: &[BackingEntry]) -> Option<
     Some(iovs)
 }
 
+/// Prefer single-hop native `CAPSET_VENUS` over double-virtualized VirGL->Zink->Venus
+/// unless the user explicitly opts in with `RENKU_VIRGL_ZINK=1`.
+fn should_init_virgl(venus_ok: bool, force_virgl_zink: bool) -> bool {
+    !venus_ok || force_virgl_zink
+}
+
+/// Cap total GPU resource allocation to 256 MiB when backed by `gpu_microvm` Venus so
+/// heavy guest compositors (Chrome/Skia) cannot OOM-kill `gpu_microvm`.
+fn resource_budget_for_mode(venus_enabled: bool) -> usize {
+    if venus_enabled {
+        MAX_VENUS_RESOURCE_BYTES
+    } else {
+        MAX_TOTAL_RESOURCE_BYTES
+    }
+}
+
 impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
     /// Create a 2D-only VirtIO GPU device (synchronous, no background worker).
     pub fn new(display_width: u32, display_height: u32) -> anyhow::Result<Self> {
         Self::new_internal(display_width, display_height, false, false, None, None)
     }
 
-    /// Create a VirtIO GPU device that attempts to initialize 3D VirGL (`libvirglrenderer.so`)
-    /// and/or native Venus (`libvenus_transport.so`, `CAPSET_VENUS`) on a dedicated GPU worker
-    /// thread (preserving EGL thread affinity), falling back cleanly to 2D-only mode if
-    /// neither is available.
+    /// Create a VirtIO GPU device that attempts to initialize native Venus (`libvenus_transport.so`,
+    /// `CAPSET_VENUS`) first, and only initializes VirGL (`libvirglrenderer.so`) when Venus is
+    /// unavailable or `RENKU_VIRGL_ZINK=1` is explicitly set (avoiding double-virtualized
+    /// VirGL->Zink->Venus glyph corruption and microVM OOM).
     pub fn new_with_virgl(display_width: u32, display_height: u32) -> anyhow::Result<Self> {
         let mut dev = Self::new_internal(display_width, display_height, false, false, None, None)?;
         let (tx, rx) = mpsc::channel::<(bool, bool)>();
         let state = Arc::clone(&dev.state);
         let cvar = Arc::clone(&dev.cvar);
         let stop = Arc::clone(&dev.stop);
+        let force_virgl_zink = std::env::var("RENKU_VIRGL_ZINK").is_ok_and(|v| v == "1");
         let handle = thread::Builder::new()
             .name("vmm-virtio-gpu".into())
             .spawn(move || {
-                let mut virgl: Option<Box<dyn VirglBackend>> =
-                    match DynVirglBackend::try_load_and_init() {
-                        Ok(b) => Some(Box::new(b)),
-                        Err(e) => {
-                            log::info!("VirtIO-GPU: 3D VirGL disabled ({e})");
-                            None
-                        }
-                    };
                 let mut venus: Option<Box<dyn VenusBackend>> = match DynVenusBackend::try_connect() {
                     Ok(b) => Some(b),
                     Err(e) => {
@@ -394,6 +407,21 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                         None
                     }
                 };
+                let mut virgl: Option<Box<dyn VirglBackend>> =
+                    if should_init_virgl(venus.is_some(), force_virgl_zink) {
+                        match DynVirglBackend::try_load_and_init() {
+                            Ok(b) => Some(Box::new(b)),
+                            Err(e) => {
+                                log::info!("VirtIO-GPU: 3D VirGL disabled ({e})");
+                                None
+                            }
+                        }
+                    } else {
+                        log::info!(
+                            "VirtIO-GPU: native CAPSET_VENUS active; skipping double-virtualized VirGL->Zink (set RENKU_VIRGL_ZINK=1 to override)"
+                        );
+                        None
+                    };
                 let _ = tx.send((virgl.is_some(), venus.is_some()));
                 Self::worker_loop(state, cvar, stop, &mut virgl, &mut venus);
             })
@@ -404,6 +432,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             let mut guard = dev.state.lock().expect("Poisoned gpu lock");
             guard.virgl_enabled = virgl_ok;
             guard.venus_enabled = venus_ok;
+            guard.resource_budget_bytes = resource_budget_for_mode(venus_ok);
             if virgl_ok || venus_ok {
                 guard.config.device_features |= 1u64 << VIRTIO_GPU_F_VIRGL;
             }
@@ -485,6 +514,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             resources: HashMap::new(),
             blobs: HashMap::new(),
             total_resource_bytes: 0,
+            resource_budget_bytes: resource_budget_for_mode(venus_enabled),
             contexts: HashSet::new(),
             venus_contexts: HashSet::new(),
             scanout_resource_id: None,
@@ -744,7 +774,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 };
-                if new_total_bytes > MAX_TOTAL_RESOURCE_BYTES {
+                if new_total_bytes > state.resource_budget_bytes {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -1294,7 +1324,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 };
-                if new_total > MAX_TOTAL_RESOURCE_BYTES {
+                if new_total > state.resource_budget_bytes {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -1829,7 +1859,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 };
-                if new_total_bytes > MAX_TOTAL_RESOURCE_BYTES {
+                if new_total_bytes > state.resource_budget_bytes {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -3208,5 +3238,14 @@ mod tests {
         );
         assert_eq!(mapper.unmapped.lock().unwrap().len(), 2);
         assert_eq!(venus.destroyed_blobs, vec![10, 11]);
+    }
+
+    #[test]
+    fn test_venus_mode_skips_double_virgl_by_default_and_caps_budget() {
+        assert!(!should_init_virgl(true, false));
+        assert!(should_init_virgl(true, true));
+        assert!(should_init_virgl(false, false));
+        assert_eq!(resource_budget_for_mode(true), MAX_VENUS_RESOURCE_BYTES);
+        assert_eq!(resource_budget_for_mode(false), MAX_TOTAL_RESOURCE_BYTES);
     }
 }
