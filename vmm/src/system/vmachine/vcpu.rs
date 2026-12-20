@@ -120,6 +120,12 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
                 self.configure_cpuid(entry.leaf, 0, 0, 0, 0, !0, !0, !0, !0)?;
                 continue;
             }
+            // Leave Leaf 0xD (Processor Extended State / XSAVE) completely under NVMM
+            // kernel control so subleaves 0, 1, and 2 (YMM_Hi128) and dynamic gxcr0
+            // sizing are never overwritten by a static userspace mask.
+            if entry.leaf == 0xD {
+                continue;
+            }
 
             // NVMM doesn't support sub-leaves in configuration currently.
             // We skip them to avoid unpredictable behavior.
@@ -151,12 +157,27 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             // This forces bits to 1 if 1, and 0 if 0.
             let set_eax = entry.eax;
             let del_eax = !entry.eax;
-            let set_ebx = entry.ebx;
-            let del_ebx = !entry.ebx;
-            let set_ecx = entry.ecx;
-            let del_ecx = !entry.ecx;
+            let mut set_ebx = entry.ebx;
+            let mut del_ebx = !entry.ebx;
+            let mut set_ecx = entry.ecx;
+            let mut del_ecx = !entry.ecx;
             let set_edx = entry.edx;
             let del_edx = !entry.edx;
+
+            // Leave XSAVE/OSXSAVE/AVX/FMA/F16C (Leaf 0x1 ECX) and AVX2 (Leaf 0x7 EBX)
+            // as kernel passthrough (set=0, del=0) so NVMM dynamically reflects guest
+            // CR4.OSXSAVE and host xcr0_valid (preserving backward compatibility with
+            // kernels that do not expose AVX).
+            if entry.leaf == 0x1 {
+                const XSAVE_AVX_ECX_BITS: u32 =
+                    (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+                set_ecx &= !XSAVE_AVX_ECX_BITS;
+                del_ecx &= !XSAVE_AVX_ECX_BITS;
+            } else if entry.leaf == 0x7 {
+                const AVX2_EBX_BIT: u32 = 1 << 5;
+                set_ebx &= !AVX2_EBX_BIT;
+                del_ebx &= !AVX2_EBX_BIT;
+            }
 
             self.configure_cpuid(
                 entry.leaf, set_eax, set_ebx, set_ecx, set_edx, del_eax, del_ebx, del_ecx, del_edx,

@@ -2101,20 +2101,17 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
             entry.edx = 0;
         }
         0x1 => {
-            // Mask unsupported/host-sensitive features: MONITOR(3), VMX(5), SMX(6), FMA(12),
-            // PDCM(15), DCA(18), x2APIC(21), TSC-Deadline(24), XSAVE(26), OSXSAVE(27), AVX(28), F16C(29).
+            // Mask unsupported/host-sensitive features: MONITOR(3), VMX(5), SMX(6),
+            // PDCM(15), DCA(18), x2APIC(21), TSC-Deadline(24).
+            // Note: FMA(12), XSAVE(26), OSXSAVE(27), AVX(28), F16C(29) are left passthrough
+            // in Vcpu::configure_from_host so NVMM dynamically gates them on xcr0_valid & CR4.OSXSAVE.
             entry.ecx &= !((1 << 3)
                 | (1 << 5)
                 | (1 << 6)
-                | (1 << 12)
                 | (1 << 15)
                 | (1 << 18)
                 | (1 << 21)
-                | (1 << 24)
-                | (1 << 26)
-                | (1 << 27)
-                | (1 << 28)
-                | (1 << 29));
+                | (1 << 24));
             // Mask MCE(7), MCA(14), DS(21), ACPI(22), TM(29), PBE(31).
             entry.edx &= !((1 << 7) | (1 << 14) | (1 << 21) | (1 << 22) | (1 << 29) | (1 << 31));
             entry.edx |= 1 << 9; // APIC
@@ -2129,7 +2126,9 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
             entry.eax = (entry.eax & !0xFC00_0000) | (max_cores_minus_one << 26);
         }
         0x7 => {
-            entry.ebx &= 0x100081;
+            // Allow FSGSBASE(0, later masked by vcpu.rs), BMI1(3), AVX2(5, passthrough),
+            // SMEP(7), BMI2(8), SMAP(20).
+            entry.ebx &= 0x1001A9;
             entry.ecx = 0;
             entry.edx = 0;
         }
@@ -3458,7 +3457,13 @@ mod tests {
         assert_eq!((leaf1.2 >> 24) & 0xFF, 1); // vcpu_id
         assert_ne!(leaf1.3 & (1 << 31), 0); // Hypervisor Present
         assert_eq!(leaf1.3 & (1 << 5), 0); // VMX masked
-        assert_eq!(leaf1.3 & (1 << 26), 0); // XSAVE masked
+        assert_eq!(leaf1.3 & (1 << 26), 0); // XSAVE left passthrough (not forced set)
+        assert_eq!(leaf1.3 & (1 << 27), 0); // OSXSAVE left passthrough (tracks CR4.OSXSAVE)
+        assert_eq!(leaf1.3 & (1 << 28), 0); // AVX left passthrough (gated by kernel xcr0_valid)
+        assert!(
+            log.iter().all(|(l, ..)| *l != 0x0D),
+            "leaf 0x0D must remain under NVMM kernel subleaf control"
+        );
 
         let leaf6 = find_last(0x6);
         assert_eq!((leaf6.1, leaf6.2, leaf6.3, leaf6.4), (1 << 2, 0, 0, 0));
@@ -3477,10 +3482,9 @@ mod tests {
         let ext8 = find_last(0x8000_0008);
         assert_eq!(ext8.3 & 0xFF, 3); // num_cpus - 1
 
-        // All unlisted leaves must be zeroed
+        // All unlisted leaves must be zeroed (0x0D is intentionally left to NVMM kernel)
         for unlisted in [
             0x0A,
-            0x0D,
             0x12,
             0x15,
             0x1F,
