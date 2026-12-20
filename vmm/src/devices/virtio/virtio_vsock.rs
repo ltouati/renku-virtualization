@@ -330,10 +330,12 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             return false;
         }
 
-        while tx_pending.len() < MAX_PENDING_TX_PKTS {
+        let mut budget = usize::from(queue.size()).max(1);
+        while budget > 0 && tx_pending.len() < MAX_PENDING_TX_PKTS {
             let Some(chain) = queue.pop_descriptor_chain(mem) else {
                 break;
             };
+            budget -= 1;
             let head_index = chain.head_index();
             tx_scratch.clear();
             let mut desc_visits = 0usize;
@@ -1814,5 +1816,40 @@ mod tests {
         assert_eq!({ VirtioVsockHdr::from_bytes(&raw_hdr).unwrap().op }, VIRTIO_VSOCK_OP_RST);
 
         dev.reset().unwrap();
+    }
+
+    #[test]
+    fn test_vsock_drain_tx_respects_per_call_chain_budget_on_short_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("vsock-budget.sock");
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let dev = VirtioVsockDevice::<MockBackend>::new(DEFAULT_GUEST_CID, sock_path).unwrap();
+
+        let queue_size = 64u16;
+        let mut state = dev.state.lock().unwrap();
+        {
+            let tx_q = &mut state.config.queues[VSOCK_VQ_TX];
+            setup_queue(&mem, tx_q, 0x1000, 0x2000, 0x3000);
+        }
+
+        // Populate descriptor 0 with 0 bytes (< VSOCK_HDR_LEN) and fill all queue_size avail entries
+        write_desc(&mem, 0x1000, 0, 0x4000, 0, 0, 0);
+        for slot in 0..queue_size {
+            let entry_addr = 0x2000 + 4 + u64::from(slot) * 2;
+            mem.write_slice(&0u16.to_le_bytes(), GuestAddress(entry_addr))
+                .unwrap();
+        }
+        mem.write_slice(&queue_size.to_le_bytes(), GuestAddress(0x2000 + 2))
+            .unwrap();
+
+        let completed = VirtioVsockDevice::drain_tx_locked(&mut state, &mem);
+        assert!(completed);
+        assert_eq!(state.tx_completions.len(), usize::from(queue_size));
+        assert!(state.tx_pending.is_empty());
+
+        let mut used_idx = [0u8; 2];
+        mem.read_slice(&mut used_idx, GuestAddress(0x3000 + 2))
+            .unwrap();
+        assert_eq!(u16::from_le_bytes(used_idx), queue_size);
     }
 }

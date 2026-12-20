@@ -262,6 +262,9 @@ where
                                 queue.reset();
                                 return;
                             }
+                            if queue.ready() {
+                                return;
+                            }
                             let new_addr = u64::from(val) << 12;
                             let size = queue.max_size();
                             let desc_size = 16 * u64::from(size);
@@ -334,5 +337,105 @@ where
                 // Config space writes not implemented for now
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::{Borrow, BorrowMut};
+    use std::sync::Mutex;
+    use virtio_device::{VirtioConfig, VirtioDeviceActions, VirtioDeviceType, VirtioMmioDevice};
+    use virtio_queue::Queue;
+
+    struct DummyLegacyDevice {
+        config: Mutex<VirtioConfig<Queue>>,
+    }
+
+    impl DummyLegacyDevice {
+        fn new() -> Self {
+            Self {
+                config: Mutex::new(VirtioConfig::new(0, vec![Queue::new(64).unwrap()], vec![0u8; 8])),
+            }
+        }
+    }
+
+    impl VirtioConfigAccess for DummyLegacyDevice {
+        fn with_config<F, R>(&self, f: F) -> R
+        where
+            F: FnOnce(&mut VirtioConfig<Queue>) -> R,
+        {
+            f(&mut self.config.lock().unwrap())
+        }
+    }
+
+    impl VirtioDeviceType for DummyLegacyDevice {
+        fn device_type(&self) -> u32 {
+            1
+        }
+    }
+
+    impl VirtioDeviceActions for DummyLegacyDevice {
+        type E = ();
+        fn activate(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+        fn reset(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    impl Borrow<VirtioConfig<Queue>> for DummyLegacyDevice {
+        fn borrow(&self) -> &VirtioConfig<Queue> {
+            unreachable!()
+        }
+    }
+
+    impl BorrowMut<VirtioConfig<Queue>> for DummyLegacyDevice {
+        fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
+            unreachable!()
+        }
+    }
+
+    impl VirtioMmioDevice for DummyLegacyDevice {
+        fn queue_notify(&mut self, _val: u32) {}
+    }
+
+    #[test]
+    fn test_legacy_pci_ignores_nonzero_pfn_while_queue_ready() {
+        let mut pci = VirtioPciDevice::new(DummyLegacyDevice::new(), 11, 0xC000, Box::new(|| {}));
+        let base = PioAddress(0xC000);
+
+        // Select queue 0 and program initial PFN = 0x10 -> desc_table = 0x10000
+        pci.pio_write(base, 14, &0u16.to_le_bytes());
+        pci.pio_write(base, 8, &0x10u32.to_le_bytes());
+
+        let (orig_desc, orig_avail, orig_used) = pci.device.with_config(|c| {
+            let q = &c.queues[0];
+            assert!(q.ready());
+            (q.desc_table(), q.avail_ring(), q.used_ring())
+        });
+        assert_eq!(orig_desc, 0x10000);
+
+        // Non-zero PFN write while queue is already ready must be ignored
+        pci.pio_write(base, 8, &0x20u32.to_le_bytes());
+        pci.device.with_config(|c| {
+            let q = &c.queues[0];
+            assert!(q.ready());
+            assert_eq!(q.desc_table(), orig_desc);
+            assert_eq!(q.avail_ring(), orig_avail);
+            assert_eq!(q.used_ring(), orig_used);
+        });
+
+        // Writing PFN = 0 resets the queue, after which a new PFN is accepted
+        pci.pio_write(base, 8, &0u32.to_le_bytes());
+        pci.device.with_config(|c| assert!(!c.queues[0].ready()));
+
+        pci.pio_write(base, 8, &0x20u32.to_le_bytes());
+        pci.device.with_config(|c| {
+            let q = &c.queues[0];
+            assert!(q.ready());
+            assert_eq!(q.desc_table(), 0x20000);
+        });
     }
 }

@@ -450,6 +450,9 @@ where
                 let val = u64::from(read_le_u32(data));
                 let sel = self.driver_feature_select;
                 self.device.with_config(|config| {
+                    if (config.device_status & VIRTIO_STATUS_FEATURES_OK) != 0 {
+                        return;
+                    }
                     let offered = config.device_features | (1u64 << VIRTIO_F_VERSION_1);
                     match sel {
                         0 => {
@@ -1058,5 +1061,31 @@ mod tests {
         pci.mmio_write(base, COMMON_CFG_OFFSET + 0x14, &[0u8]);
         pci.mmio_read(base, COMMON_CFG_OFFSET + 0x10, &mut v2);
         assert_eq!(u16::from_le_bytes(v2), VIRTIO_MSI_NO_VECTOR);
+    }
+
+    #[test]
+    fn test_modern_pci_ignores_driver_features_after_features_ok() {
+        let dev = DummyModernDevice::new();
+        let mut pci = VirtioPciModernDevice::new(dev, 10, 0xE000_4000, Box::new(|| {}));
+        let base = MmioAddress(0xE000_4000);
+
+        // Negotiate VIRTIO_F_VERSION_1 (bit 32) only, leaving bit 3 unset
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x08, &1u32.to_le_bytes());
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x0C, &1u32.to_le_bytes());
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x14, &[0x0Bu8]); // ACK | DRIVER | FEATURES_OK
+
+        let mut st = [0u8; 1];
+        pci.mmio_read(base, COMMON_CFG_OFFSET + 0x14, &mut st);
+        assert_ne!(st[0] & VIRTIO_STATUS_FEATURES_OK, 0);
+
+        // Attempt to mutate driver_features (low and high dwords) after FEATURES_OK -> must be ignored
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x08, &0u32.to_le_bytes());
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x0C, &(1u32 << 3).to_le_bytes());
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x08, &1u32.to_le_bytes());
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x0C, &0u32.to_le_bytes());
+
+        pci.device.with_config(|c| {
+            assert_eq!(c.driver_features, 1u64 << VIRTIO_F_VERSION_1);
+        });
     }
 }

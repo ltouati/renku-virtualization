@@ -16,7 +16,7 @@ use virtio_bindings::virtio_config::{VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_
 use virtio_bindings::virtio_ids;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use virtio_device::VirtioConfig;
-use virtio_queue::{Queue, QueueOwnedT};
+use virtio_queue::{Queue, QueueOwnedT, QueueT};
 
 const DEVICE_RESET: u32 = 0x0;
 
@@ -369,18 +369,65 @@ pub fn signal_level_interrupt<B: HypervisorBackend>(
     signal_guest_interrupt(config, pic, irq_line, true);
 }
 
-/// Safely consumes all available descriptor chains from the queue.
-/// This helper ensures the iterator is created once and consumed fully,
-/// preventing infinite loops where the iterator is recreated in a loop.
+/// Safely consumes available descriptor chains from the queue up to one ring size.
+/// This helper ensures the iterator is created once and bounded per notify,
+/// preventing infinite loops and excessive synchronous VMEXIT amplification.
 pub fn consume_queue_iterator<F>(queue: &mut Queue, mem: &vm_memory::GuestMemoryMmap, mut f: F)
 where
     F: FnMut(virtio_queue::DescriptorChain<&vm_memory::GuestMemoryMmap>),
 {
+    let budget = usize::from(queue.size()).max(1);
     if let Ok(iter) = queue.iter(mem) {
-        for chain in iter {
+        for chain in iter.take(budget) {
             f(chain);
         }
     } else {
         // Log error or ignore
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    #[test]
+    fn test_consume_queue_iterator_caps_to_queue_size() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mut queue = Queue::new(256).unwrap();
+        queue.set_size(256);
+        queue.set_desc_table_address(Some(0x1000), Some(0));
+        queue.set_avail_ring_address(Some(0x2000), Some(0));
+        queue.set_used_ring_address(Some(0x3000), Some(0));
+        queue.set_ready(true);
+
+        // Descriptor 0: 16-byte buffer at 0x4000
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&0x4000u64.to_le_bytes());
+        desc[8..12].copy_from_slice(&16u32.to_le_bytes());
+        mem.write_slice(&desc, GuestAddress(0x1000)).unwrap();
+
+        // Point all 256 avail ring slots to desc 0; first verify full ring (256), then inflated avail.idx (5000)
+        for slot in 0u16..256 {
+            mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2000 + 4 + u64::from(slot) * 2))
+                .unwrap();
+        }
+        mem.write_slice(&256u16.to_le_bytes(), GuestAddress(0x2000 + 2))
+            .unwrap();
+
+        let mut count = 0usize;
+        consume_queue_iterator(&mut queue, &mem, |_chain| {
+            count += 1;
+        });
+        assert_eq!(count, 256);
+
+        // Inflated avail.idx far beyond queue size must never process more than queue.size() chains
+        mem.write_slice(&5000u16.to_le_bytes(), GuestAddress(0x2000 + 2))
+            .unwrap();
+        let mut count_inflated = 0usize;
+        consume_queue_iterator(&mut queue, &mem, |_chain| {
+            count_inflated += 1;
+        });
+        assert!(count_inflated <= 256);
     }
 }

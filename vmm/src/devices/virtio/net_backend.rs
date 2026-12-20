@@ -39,8 +39,8 @@ pub struct UserNetConfig {
     pub upstream_dns: Option<Ipv4Addr>,
     /// Optional Unix socket path for live runtime `ADD <port>` / `DEL <port>` hostfwd control.
     pub net_ctl_socket: Option<PathBuf>,
-    /// Allow guest traffic to `gateway_ip` (`10.0.2.2`) to reach host `127.0.0.1` (default `true`;
-    /// set `loopback=off` or `restrict=on` to isolate untrusted guests from host loopback services).
+    /// Allow guest traffic to `gateway_ip` (`10.0.2.2`) to reach host `127.0.0.1` (default `false`;
+    /// opt in via `loopback=on` to expose host loopback services to the guest).
     pub allow_host_loopback: bool,
     /// When `true`, block guest outbound access to host loopback and private RFC1918 LANs.
     pub restrict: bool,
@@ -56,7 +56,7 @@ impl Default for UserNetConfig {
             host_fwds: Vec::new(),
             upstream_dns: None,
             net_ctl_socket: None,
-            allow_host_loopback: true,
+            allow_host_loopback: false,
             restrict: false,
         }
     }
@@ -392,6 +392,14 @@ mod tests {
         assert_eq!(
             NetConfig::parse("user").unwrap(),
             NetConfig::User(UserNetConfig::default())
+        );
+        assert!(!UserNetConfig::default().allow_host_loopback);
+        assert_eq!(
+            NetConfig::parse("user,loopback=on").unwrap(),
+            NetConfig::User(UserNetConfig {
+                allow_host_loopback: true,
+                ..UserNetConfig::default()
+            })
         );
 
         let cfg = NetConfig::parse(

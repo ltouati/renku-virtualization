@@ -1666,7 +1666,11 @@ mod tests {
             echo_srv.send_to(&buf[..n], peer).unwrap();
         });
 
-        let mut backend = UserNetBackend::new(UserNetConfig::default()).unwrap();
+        let mut backend = UserNetBackend::new(UserNetConfig {
+            allow_host_loopback: true,
+            ..UserNetConfig::default()
+        })
+        .unwrap();
         let frame = build_udp_ipv4_eth_frame(
             EthernetAddress(DEFAULT_GUEST_MAC),
             EthernetAddress(GATEWAY_MAC),
@@ -1725,6 +1729,7 @@ mod tests {
                 host_port: fwd_port,
                 guest_port: 8080,
             }],
+            allow_host_loopback: true,
             ..UserNetConfig::default()
         };
         let mut backend = UserNetBackend::new(cfg).unwrap();
@@ -1856,7 +1861,11 @@ mod tests {
         let closed_port = tmp.local_addr().unwrap().port();
         drop(tmp);
 
-        let mut backend = UserNetBackend::new(UserNetConfig::default()).unwrap();
+        let mut backend = UserNetBackend::new(UserNetConfig {
+            allow_host_loopback: true,
+            ..UserNetConfig::default()
+        })
+        .unwrap();
         let mut guest_phy = VirtualPhy::new();
         let mut guest_iface = Interface::new(
             IfaceConfig::new(EthernetAddress(DEFAULT_GUEST_MAC).into()),
@@ -2058,6 +2067,25 @@ mod tests {
         assert!(
             TcpStream::connect(("127.0.0.1", port)).is_err(),
             "unterminated net-ctl line must be ignored"
+        );
+    }
+
+    #[test]
+    fn test_user_net_blocks_host_loopback_by_default() {
+        let mut default_backend = UserNetBackend::new(UserNetConfig::default()).unwrap();
+        assert_eq!(
+            default_backend.resolve_outbound_target(Ipv4Addr::new(10, 0, 2, 2), 8080),
+            None
+        );
+
+        let mut opt_in_backend = UserNetBackend::new(UserNetConfig {
+            allow_host_loopback: true,
+            ..UserNetConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            opt_in_backend.resolve_outbound_target(Ipv4Addr::new(10, 0, 2, 2), 8080),
+            Some(Ipv4Addr::LOCALHOST)
         );
     }
 }
