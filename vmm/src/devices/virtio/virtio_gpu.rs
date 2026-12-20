@@ -413,9 +413,13 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                         None
                     }
                 };
-                let venus_host_present = ["/var/run/venus/renku-venus.sock", "/tmp/renku-venus.sock"]
-                    .iter()
-                    .any(|p| std::path::Path::new(p).exists());
+                let venus_host_present = std::env::var("RENKU_VENUS_SOCKET")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|s| std::path::Path::new(&s).exists())
+                    || ["/var/run/venus/renku-venus.sock", "/tmp/renku-venus.sock"]
+                        .iter()
+                        .any(|p| std::path::Path::new(p).exists());
                 let mut virgl: Option<Box<dyn VirglBackend>> =
                     if should_init_virgl(venus.is_some(), venus_host_present, force_virgl_zink) {
                         match DynVirglBackend::try_load_and_init() {

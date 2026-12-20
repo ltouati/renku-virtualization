@@ -108,13 +108,8 @@ pub trait HostBlobMapper: Send + Sync {
 /// `nvmm_hva_map` on `venus_shm_xfer` replaces the shared mapping with private RAM
 /// and `nvmm_hva_unmap` unmaps it from `vmm-cli`, causing `SIGSEGV` in `memset`.
 pub fn host_supports_shared_blob_mapping() -> bool {
-    let force = std::env::var_os("RENKU_VENUS_FORCE_BAR2").is_some();
-    #[cfg(target_os = "haiku")]
-    let has_attach =
-        !unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"nvmm_hva_attach".as_ptr()) }.is_null();
-    #[cfg(not(target_os = "haiku"))]
-    let has_attach = false;
-    force || has_attach
+    std::env::var_os("RENKU_VENUS_FORCE_BAR2").is_some()
+        || crate::system::backend::NvmmBackend::has_hva_attach()
 }
 
 /// Production `HostBlobMapper` backed by NVMM `hva_map`/`gpa_map` and `gpa_unmap`/`hva_unmap`.

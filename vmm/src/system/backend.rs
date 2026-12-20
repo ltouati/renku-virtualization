@@ -438,6 +438,35 @@ fn parse_nvmm_exit(
     }
 }
 
+type FnNvmmHvaAttach = unsafe extern "C" fn(*mut NvmmMachine, usize, usize) -> libc::c_int;
+
+impl NvmmBackend {
+    /// Resolve `nvmm_hva_attach` once from the host `libnvmm.so` symbol table.
+    pub fn resolve_hva_attach() -> Option<FnNvmmHvaAttach> {
+        static CACHE: std::sync::OnceLock<Option<FnNvmmHvaAttach>> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| {
+            #[cfg(target_os = "haiku")]
+            {
+                let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"nvmm_hva_attach".as_ptr()) };
+                if sym.is_null() {
+                    None
+                } else {
+                    Some(unsafe { std::mem::transmute::<*mut c_void, FnNvmmHvaAttach>(sym) })
+                }
+            }
+            #[cfg(not(target_os = "haiku"))]
+            {
+                None
+            }
+        })
+    }
+
+    /// Returns `true` when the host `libnvmm.so` exports `nvmm_hva_attach`.
+    pub fn has_hva_attach() -> bool {
+        Self::resolve_hva_attach().is_some()
+    }
+}
+
 impl HypervisorBackend for NvmmBackend {
     type MachineHandle = NvmmMachineHandle;
     type VcpuHandle = NvmmVcpuHandle;
@@ -455,12 +484,9 @@ impl HypervisorBackend for NvmmBackend {
     }
 
     unsafe fn hva_attach(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32 {
-        type FnHvaAttach = unsafe extern "C" fn(*mut NvmmMachine, usize, usize) -> libc::c_int;
-        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"nvmm_hva_attach".as_ptr()) };
-        if sym.is_null() {
+        let Some(func) = Self::resolve_hva_attach() else {
             return -1;
-        }
-        let func: FnHvaAttach = unsafe { std::mem::transmute(sym) };
+        };
         unsafe { func(mach.as_ptr(), hva, size) }
     }
 
