@@ -821,6 +821,10 @@ impl UserNetBackend {
             TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
             TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
         );
+        // Zero-latency VirtIO link: disable delayed ACKs and Nagle so guest
+        // upload bursts never stall waiting 10ms for smoltcp window ACKs.
+        sock.set_ack_delay(None);
+        sock.set_nagle_enabled(false);
         let listen_ep = IpListenEndpoint {
             addr: Some(IpAddress::Ipv4(to_smol_v4(dst_ip))),
             port: dst_port,
@@ -871,6 +875,8 @@ impl UserNetBackend {
                 TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
                 TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
             );
+            sock.set_ack_delay(None);
+            sock.set_nagle_enabled(false);
             let remote = (IpAddress::Ipv4(to_smol_v4(self.cfg.guest_ip)), guest_port);
             let local = (
                 IpAddress::Ipv4(to_smol_v4(self.cfg.gateway_ip)),
@@ -1005,19 +1011,10 @@ impl UserNetBackend {
             {
                 let sock = self.sockets.get_mut::<TcpSocket>(handle);
 
-                // Guest -> Host
+                // Guest -> Host: flush any staged bytes first, then stream directly from
+                // smoltcp into the host socket to avoid extra VecDeque copies on hot uploads.
                 if !*host_write_closed {
-                    // Drain from smoltcp into staging buffer if room
-                    while sock.can_recv() && to_host_buf.len() < TCP_SOCKET_BUF_SIZE {
-                        let max_pull = (TCP_SOCKET_BUF_SIZE - to_host_buf.len()).min(self.scratch.len());
-                        match sock.recv_slice(&mut self.scratch[..max_pull]) {
-                            Ok(0) => break,
-                            Ok(n) => to_host_buf.extend(&self.scratch[..n]),
-                            Err(_) => break,
-                        }
-                    }
-
-                    // Flush staging buffer to host TCP socket
+                    let mut host_blocked = false;
                     while !to_host_buf.is_empty() {
                         let (first, _) = to_host_buf.as_slices();
                         match stream.write(first) {
@@ -1028,13 +1025,63 @@ impl UserNetBackend {
                             Ok(n) => {
                                 to_host_buf.drain(..n);
                             }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                host_blocked = true;
+                                break;
+                            }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => {
                                 sock.abort();
                                 remove = true;
                                 aborted = true;
                                 break;
+                            }
+                        }
+                    }
+
+                    if !remove && !*host_write_closed && !host_blocked {
+                        while sock.can_recv() {
+                            let n = match sock.recv_slice(&mut self.scratch) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            let mut written = 0usize;
+                            while written < n {
+                                match stream.write(&self.scratch[written..n]) {
+                                    Ok(0) => {
+                                        *host_write_closed = true;
+                                        break;
+                                    }
+                                    Ok(w) => written += w,
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                        to_host_buf.extend(&self.scratch[written..n]);
+                                        host_blocked = true;
+                                        break;
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                    Err(_) => {
+                                        sock.abort();
+                                        remove = true;
+                                        aborted = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if remove || *host_write_closed || host_blocked {
+                                break;
+                            }
+                        }
+                    }
+
+                    // If host socket is temporarily full, keep draining smoltcp up to cap so
+                    // the guest TCP window stays open while waiting for POLLOUT.
+                    if !remove && !*host_write_closed && host_blocked {
+                        while sock.can_recv() && to_host_buf.len() < TCP_SOCKET_BUF_SIZE {
+                            let max_pull =
+                                (TCP_SOCKET_BUF_SIZE - to_host_buf.len()).min(self.scratch.len());
+                            match sock.recv_slice(&mut self.scratch[..max_pull]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => to_host_buf.extend(&self.scratch[..n]),
                             }
                         }
                     }
@@ -1126,6 +1173,7 @@ impl NetBackend for UserNetBackend {
             return Ok(());
         }
 
+        let mut defer_poll = false;
         if let Ok(eth) = EthernetFrame::new_checked(frame)
             && eth.ethertype() == EthernetProtocol::Ipv4
             && let Ok(ip) = Ipv4Packet::new_checked(eth.payload())
@@ -1158,30 +1206,34 @@ impl NetBackend for UserNetBackend {
                     }
                 }
                 IpProtocol::Tcp => {
-                    if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
-                        && tcp.syn()
-                        && !tcp.ack()
-                    {
-                        self.maybe_prepare_outbound_tcp(
-                            eth.src_addr(),
-                            src_ip,
-                            tcp.src_port(),
-                            dst_ip,
-                            tcp.dst_port(),
-                        );
+                    if let Ok(tcp) = TcpPacket::new_checked(ip.payload()) {
+                        if tcp.syn() && !tcp.ack() {
+                            self.maybe_prepare_outbound_tcp(
+                                eth.src_addr(),
+                                src_ip,
+                                tcp.src_port(),
+                                dst_ip,
+                                tcp.dst_port(),
+                            );
+                        } else {
+                            defer_poll = true;
+                        }
                     }
                 }
                 _ => {}
             }
         }
 
-        // Feed Ethernet frame into smoltcp and poll immediately so any newly-created
-        // listening TCP socket binds deterministically to this 4-tuple.
+        // Queue Ethernet frame into smoltcp; poll immediately for ARP/ICMP/TCP-SYN
+        // (and when RX queue is half-full), while batching established TCP data/ACK
+        // bursts for a single `iface.poll()` in `poll_now()`.
         let mut pooled = self.phy.alloc_frame(frame.len());
         pooled.copy_from_slice(frame);
         self.phy.push_rx(pooled);
-        let now = self.now_smol();
-        let _ = self.iface.poll(now, &mut self.phy, &mut self.sockets);
+        if !defer_poll || self.phy.rx_queue.len() >= MAX_PHY_QUEUE / 2 {
+            let now = self.now_smol();
+            let _ = self.iface.poll(now, &mut self.phy, &mut self.sockets);
+        }
         Ok(())
     }
 
