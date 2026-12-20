@@ -18,6 +18,8 @@ pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4;
 
 /// `VENUS_FEAT_VIRGL_VENUS` from `renku-venus/include/graphics/venus/venus_protocol.h`.
 pub const VENUS_FEAT_VIRGL_VENUS: u32 = 1 << 0;
+/// `VENUS_BLOB_FLAG_EXACT_RES_ID` from `renku-venus/include/graphics/venus/venus_protocol.h`.
+pub const VENUS_BLOB_FLAG_EXACT_RES_ID: u32 = 1 << 3;
 
 /// VirtIO-GPU PCI host-visible shared memory BAR2 default GPA & size (128 MiB, aligned).
 /// Placed at `0xE800_0000..0xF000_0000` to avoid colliding with Modern PCI BAR0s
@@ -98,6 +100,26 @@ pub trait HostBlobMapper: Send + Sync {
     /// # Safety
     /// Must match a prior successful `map_blob(hva, gpa, size)`.
     unsafe fn unmap_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32>;
+}
+
+/// Returns `true` when the host NVMM runtime supports attaching an existing shared
+/// memory area (`nvmm_hva_attach`) without overwriting it with a fresh anonymous
+/// `os_vmobj`. On current RenkuOS kernels where only `nvmm_hva_map` exists, calling
+/// `nvmm_hva_map` on `venus_shm_xfer` replaces the shared mapping with private RAM
+/// and `nvmm_hva_unmap` unmaps it from `vmm-cli`, causing `SIGSEGV` in `memset`.
+pub fn host_supports_shared_blob_mapping() -> bool {
+    if std::env::var_os("RENKU_VENUS_FORCE_BAR2").is_some() {
+        return true;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"nvmm_hva_attach".as_ptr()) };
+        !sym.is_null()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
 }
 
 /// Production `HostBlobMapper` backed by NVMM `hva_map`/`gpa_map` and `gpa_unmap`/`hva_unmap`.
@@ -184,6 +206,8 @@ type FnCtxCreate = unsafe extern "C" fn(*mut c_void, u32, *const c_char, *mut u3
 type FnCtxDestroy = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
 type FnBlobCreate =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, u64, u64, *mut VenusBlob) -> c_int;
+type FnBlobCreateWithId =
+    unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u64, u64, *mut VenusBlob) -> c_int;
 type FnBlobDestroy = unsafe extern "C" fn(*mut c_void, u32, *mut VenusBlob) -> c_int;
 type FnSubmitCs = unsafe extern "C" fn(
     *mut c_void,
@@ -204,6 +228,7 @@ struct VenusFns {
     ctx_create: FnCtxCreate,
     ctx_destroy: FnCtxDestroy,
     blob_create: FnBlobCreate,
+    blob_create_with_id: Option<FnBlobCreateWithId>,
     blob_destroy: FnBlobDestroy,
     submit_cs: FnSubmitCs,
 }
@@ -241,6 +266,12 @@ impl DynVenusBackend {
     /// Attempt to load `libvenus_transport.so`, connect to `gpu_microvm`, verify
     /// `VENUS_FEAT_VIRGL_VENUS`, and fetch the `CAPSET_VENUS` capability payload.
     pub fn try_connect() -> Result<Box<dyn VenusBackend>, String> {
+        if !host_supports_shared_blob_mapping() {
+            return Err(
+                "host NVMM lacks nvmm_hva_attach for shared BAR2 Venus blobs (set RENKU_VENUS_FORCE_BAR2=1 to override)"
+                    .into(),
+            );
+        }
         let lib_candidates = [
             "libvenus_transport.so",
             "/boot/system/lib/libvenus_transport.so",
@@ -278,6 +309,7 @@ impl DynVenusBackend {
                     ctx_create: load(dl, c"venus_client_ctx_create")?,
                     ctx_destroy: load(dl, c"venus_client_ctx_destroy")?,
                     blob_create: load(dl, c"venus_client_blob_create")?,
+                    blob_create_with_id: load(dl, c"venus_client_blob_create_with_id").ok(),
                     blob_destroy: load(dl, c"venus_client_blob_destroy")?,
                     submit_cs: load(dl, c"venus_client_submit_cs")?,
                 };
@@ -436,16 +468,31 @@ impl VenusBackend for DynVenusBackend {
             size: 0,
             host_ptr: ptr::null_mut(),
         };
-        let rc = unsafe {
-            (self.fns.blob_create)(
-                self.client,
-                host_ctx_id,
-                blob_mem,
-                blob_flags,
-                blob_id,
-                size,
-                &mut blob,
-            )
+        let rc = if let Some(create_with_id) = self.fns.blob_create_with_id {
+            unsafe {
+                create_with_id(
+                    self.client,
+                    host_ctx_id,
+                    guest_res_id,
+                    blob_mem,
+                    blob_flags | VENUS_BLOB_FLAG_EXACT_RES_ID,
+                    blob_id,
+                    size,
+                    &mut blob,
+                )
+            }
+        } else {
+            unsafe {
+                (self.fns.blob_create)(
+                    self.client,
+                    host_ctx_id,
+                    blob_mem,
+                    blob_flags,
+                    blob_id,
+                    size,
+                    &mut blob,
+                )
+            }
         };
         if rc != 0 || blob.host_ptr.is_null() || blob.size < size {
             if blob.resource_id != 0 {

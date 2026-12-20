@@ -56,8 +56,8 @@ pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 pub const VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
 pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
 pub const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
-pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010F;
-pub const VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: u32 = 0x0110;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010C;
+pub const VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: u32 = 0x010D;
 
 // 3D (VirGL / Venus) commands
 pub const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
@@ -76,7 +76,7 @@ pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
 pub const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
-pub const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1105;
+pub const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1106;
 pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
@@ -365,9 +365,15 @@ fn backing_to_iovecs(mem: &GuestMemoryMmap, entries: &[BackingEntry]) -> Option<
 }
 
 /// Prefer single-hop native `CAPSET_VENUS` over double-virtualized VirGL->Zink->Venus
-/// unless the user explicitly opts in with `RENKU_VIRGL_ZINK=1`.
-fn should_init_virgl(venus_ok: bool, force_virgl_zink: bool) -> bool {
-    !venus_ok || force_virgl_zink
+/// unless the user explicitly opts in with `RENKU_VIRGL_ZINK=1`. When `renku-venus` is
+/// running on the host but `CAPSET_VENUS` cannot attach BAR2 blobs yet (missing
+/// `nvmm_hva_attach`), skip VirGL->Zink as well to avoid Haswell Zink glyph corruption
+/// and `gpu_microvm` OOMs.
+fn should_init_virgl(venus_ok: bool, venus_host_present: bool, force_virgl_zink: bool) -> bool {
+    if force_virgl_zink {
+        return true;
+    }
+    !venus_ok && !venus_host_present
 }
 
 /// Cap total GPU resource allocation to 256 MiB when backed by `gpu_microvm` Venus so
@@ -407,8 +413,11 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                         None
                     }
                 };
+                let venus_host_present = ["/var/run/venus/renku-venus.sock", "/tmp/renku-venus.sock"]
+                    .iter()
+                    .any(|p| std::path::Path::new(p).exists());
                 let mut virgl: Option<Box<dyn VirglBackend>> =
-                    if should_init_virgl(venus.is_some(), force_virgl_zink) {
+                    if should_init_virgl(venus.is_some(), venus_host_present, force_virgl_zink) {
                         match DynVirglBackend::try_load_and_init() {
                             Ok(b) => Some(Box::new(b)),
                             Err(e) => {
@@ -3242,10 +3251,26 @@ mod tests {
 
     #[test]
     fn test_venus_mode_skips_double_virgl_by_default_and_caps_budget() {
-        assert!(!should_init_virgl(true, false));
-        assert!(should_init_virgl(true, true));
-        assert!(should_init_virgl(false, false));
+        assert!(!should_init_virgl(true, true, false));
+        assert!(!should_init_virgl(false, true, false));
+        assert!(should_init_virgl(true, true, true));
+        assert!(should_init_virgl(false, true, true));
+        assert!(should_init_virgl(false, false, false));
         assert_eq!(resource_budget_for_mode(true), MAX_VENUS_RESOURCE_BYTES);
         assert_eq!(resource_budget_for_mode(false), MAX_TOTAL_RESOURCE_BYTES);
+    }
+
+    #[test]
+    fn test_virtio_gpu_uapi_opcodes_match_linux_header() {
+        // Values from Linux include/uapi/linux/virtio_gpu.h
+        assert_eq!(VIRTIO_GPU_CMD_GET_CAPSET_INFO, 0x0108);
+        assert_eq!(VIRTIO_GPU_CMD_GET_CAPSET, 0x0109);
+        assert_eq!(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 0x010C);
+        assert_eq!(VIRTIO_GPU_CMD_SET_SCANOUT_BLOB, 0x010D);
+        assert_eq!(VIRTIO_GPU_CMD_CTX_CREATE, 0x0200);
+        assert_eq!(VIRTIO_GPU_CMD_SUBMIT_3D, 0x0207);
+        assert_eq!(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0x0208);
+        assert_eq!(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0x0209);
+        assert_eq!(VIRTIO_GPU_RESP_OK_MAP_INFO, 0x1106);
     }
 }
