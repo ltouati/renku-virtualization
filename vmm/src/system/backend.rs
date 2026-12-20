@@ -14,8 +14,10 @@ use crate::types::VmExit;
 use anyhow::{Result, anyhow};
 use iced_x86::{Decoder, DecoderOptions, OpKind};
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::io;
+use std::pin::Pin;
 
 // Helper struct for host CPUID
 #[derive(Debug, Clone)]
@@ -30,7 +32,7 @@ pub struct NvmmCpuidEntry {
 
 /// Trait to abstract NVMM hypervisor calls.
 pub trait HypervisorBackend: Send + Sync {
-    type MachineHandle: Send;
+    type MachineHandle: Send + Sync;
     type VcpuHandle: Send;
 
     /// Allocate a new VCPU handle.
@@ -39,19 +41,19 @@ pub trait HypervisorBackend: Send + Sync {
     /// Destroy a machine.
     /// # Safety
     /// Dereferences raw pointers.
-    unsafe fn machine_destroy(&self, mach: &mut Self::MachineHandle) -> i32;
+    unsafe fn machine_destroy(&self, mach: &Self::MachineHandle) -> i32;
 
     /// Map a host virtual address.
     /// # Safety
     /// Dereferences raw pointers.
-    unsafe fn hva_map(&self, mach: &mut Self::MachineHandle, hva: usize, size: usize) -> i32;
+    unsafe fn hva_map(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32;
 
     /// Map a guest physical address.
     /// # Safety
     /// Dereferences raw pointers.
     unsafe fn gpa_map(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         hva: usize,
         gpa: u64,
         size: usize,
@@ -63,7 +65,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vcpu_create(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         cpuid: NvmmCpuid,
         vcpu: &mut Self::VcpuHandle,
     ) -> i32;
@@ -73,7 +75,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vcpu_destroy(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> i32;
 
@@ -82,7 +84,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vcpu_run(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> Result<VmExit>;
 
@@ -91,7 +93,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn get_vcpu_state(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         flags: u64,
     ) -> Result<NvmmX64State>;
@@ -101,7 +103,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn set_vcpu_state(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         state: &NvmmX64State,
         flags: u64,
@@ -113,7 +115,7 @@ pub trait HypervisorBackend: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     unsafe fn configure_cpuid(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         leaf: u32,
         set_eax: u32,
@@ -131,7 +133,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vcpu_inject(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         vector: u8,
     ) -> i32;
@@ -139,7 +141,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dump VCPU state.
     /// # Safety
     /// Dereferences raw pointers.
-    unsafe fn vcpu_dump(&self, mach: &mut Self::MachineHandle, vcpu: &mut Self::VcpuHandle);
+    unsafe fn vcpu_dump(&self, mach: &Self::MachineHandle, vcpu: &mut Self::VcpuHandle);
 
     /// Get Host CPUID entries supported/available.
     fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>>;
@@ -149,7 +151,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn request_interrupt_window(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> Result<()>;
 
@@ -160,7 +162,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vlapic_read(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         reg: u64,
     ) -> Result<u64>;
@@ -172,7 +174,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vlapic_write(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         reg: u64,
         val: u64,
@@ -183,7 +185,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// # Safety
     ///
     /// Dereferences raw pointers.
-    unsafe fn vioapic_read(&self, mach: &mut Self::MachineHandle, reg: u32) -> Result<u64>;
+    unsafe fn vioapic_read(&self, mach: &Self::MachineHandle, reg: u32) -> Result<u64>;
 
     /// Write vIOAPIC register.
     ///
@@ -192,7 +194,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vioapic_write(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         reg: u32,
         val: u64,
     ) -> Result<()>;
@@ -202,14 +204,14 @@ pub trait HypervisorBackend: Send + Sync {
     /// # Safety
     ///
     /// Dereferences raw pointers.
-    unsafe fn vpic_read(&self, mach: &mut Self::MachineHandle, port: u32) -> Result<u8>;
+    unsafe fn vpic_read(&self, mach: &Self::MachineHandle, port: u32) -> Result<u8>;
 
     /// Write vPIC register.
     ///
     /// # Safety
     ///
     /// Dereferences raw pointers.
-    unsafe fn vpic_write(&self, mach: &mut Self::MachineHandle, port: u32, val: u8) -> Result<()>;
+    unsafe fn vpic_write(&self, mach: &Self::MachineHandle, port: u32, val: u8) -> Result<()>;
 
     /// Set IOAPIC IRQ line level.
     ///
@@ -218,7 +220,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vioapic_set_irq(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         irq: i32,
         level: bool,
     ) -> Result<()>;
@@ -230,7 +232,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vpic_set_irq(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         irq: i32,
         level: bool,
     ) -> Result<()>;
@@ -242,7 +244,7 @@ pub trait HypervisorBackend: Send + Sync {
     /// Dereferences raw pointers.
     unsafe fn vlapic_msi(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         addr: u64,
         data: u32,
     ) -> Result<()>;
@@ -251,9 +253,33 @@ pub trait HypervisorBackend: Send + Sync {
 /// Real NVMM backend implementation.
 pub struct NvmmBackend;
 
-/// Wrapper for `NvmmMachine` to implement Send
-pub struct NvmmMachineHandle(pub Box<NvmmMachine>);
+/// Wrapper for `NvmmMachine` backed by a pinned `UnsafeCell` so concurrent FFI calls
+/// pass `UnsafeCell::get()` directly to C without materializing aliasing `&mut` references.
+pub struct NvmmMachineHandle(pub Pin<Box<UnsafeCell<NvmmMachine>>>);
 unsafe impl Send for NvmmMachineHandle {}
+unsafe impl Sync for NvmmMachineHandle {}
+
+impl NvmmMachineHandle {
+    #[must_use]
+    pub fn new(raw: NvmmMachine) -> Self {
+        Self(Box::pin(UnsafeCell::new(raw)))
+    }
+
+    /// Allocate a zero-initialized `NvmmMachineHandle` for FFI creation or mock tests.
+    ///
+    /// # Safety
+    /// Caller must initialize the underlying `NvmmMachine` via `nvmm_machine_create` before
+    /// passing it to real NVMM FFI calls (or only use it with `MockBackend`).
+    #[must_use]
+    pub unsafe fn zeroed() -> Self {
+        Self::new(unsafe { std::mem::zeroed() })
+    }
+
+    #[must_use]
+    pub fn as_ptr(&self) -> *mut NvmmMachine {
+        self.0.get()
+    }
+}
 
 /// Wrapper for `NvmmVcpu` to implement Send
 pub struct NvmmVcpuHandle(pub Box<NvmmVcpu>);
@@ -391,48 +417,48 @@ impl HypervisorBackend for NvmmBackend {
         NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() }))
     }
 
-    unsafe fn machine_destroy(&self, mach: &mut Self::MachineHandle) -> i32 {
-        unsafe { nvmm_machine_destroy(&raw mut *mach.0) }
+    unsafe fn machine_destroy(&self, mach: &Self::MachineHandle) -> i32 {
+        unsafe { nvmm_machine_destroy(mach.as_ptr()) }
     }
 
-    unsafe fn hva_map(&self, mach: &mut Self::MachineHandle, hva: usize, size: usize) -> i32 {
-        unsafe { nvmm_hva_map(&raw mut *mach.0, hva, size) }
+    unsafe fn hva_map(&self, mach: &Self::MachineHandle, hva: usize, size: usize) -> i32 {
+        unsafe { nvmm_hva_map(mach.as_ptr(), hva, size) }
     }
 
     unsafe fn gpa_map(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         hva: usize,
         gpa: u64,
         size: usize,
         flags: i32,
     ) -> i32 {
-        unsafe { nvmm_gpa_map(&raw mut *mach.0, hva, gpa, size, flags) }
+        unsafe { nvmm_gpa_map(mach.as_ptr(), hva, gpa, size, flags) }
     }
 
     unsafe fn vcpu_create(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         cpuid: NvmmCpuid,
         vcpu: &mut Self::VcpuHandle,
     ) -> i32 {
-        unsafe { nvmm_vcpu_create(&raw mut *mach.0, cpuid, &raw mut *vcpu.0) }
+        unsafe { nvmm_vcpu_create(mach.as_ptr(), cpuid, &raw mut *vcpu.0) }
     }
 
     unsafe fn vcpu_destroy(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> i32 {
-        unsafe { nvmm_vcpu_destroy(&raw mut *mach.0, &raw mut *vcpu.0) }
+        unsafe { nvmm_vcpu_destroy(mach.as_ptr(), &raw mut *vcpu.0) }
     }
 
     unsafe fn vcpu_run(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> Result<VmExit> {
-        let ret = unsafe { nvmm_vcpu_run(&raw mut *mach.0, &raw mut *vcpu.0) };
+        let ret = unsafe { nvmm_vcpu_run(mach.as_ptr(), &raw mut *vcpu.0) };
         if ret != 0 {
             let err = io::Error::last_os_error();
             let raw_err = err.raw_os_error().unwrap_or(0);
@@ -464,11 +490,11 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn get_vcpu_state(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         flags: u64,
     ) -> Result<NvmmX64State> {
-        let ret = unsafe { nvmm_vcpu_getstate(&raw mut *mach.0, &raw mut *vcpu.0, flags) };
+        let ret = unsafe { nvmm_vcpu_getstate(mach.as_ptr(), &raw mut *vcpu.0, flags) };
         if ret != 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -482,7 +508,7 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn set_vcpu_state(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         state: &NvmmX64State,
         flags: u64,
@@ -520,7 +546,7 @@ impl HypervisorBackend for NvmmBackend {
                 }
             }
         }
-        let ret = unsafe { nvmm_vcpu_setstate(&raw mut *mach.0, &raw mut *vcpu.0, flags) };
+        let ret = unsafe { nvmm_vcpu_setstate(mach.as_ptr(), &raw mut *vcpu.0, flags) };
         if ret != 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -529,7 +555,7 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn configure_cpuid(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         leaf: u32,
         set_eax: u32,
@@ -563,7 +589,7 @@ impl HypervisorBackend for NvmmBackend {
         };
         let ret = unsafe {
             nvmm_vcpu_configure(
-                &raw mut *mach.0,
+                mach.as_ptr(),
                 &raw mut *vcpu.0,
                 NVMM_VCPU_CONF_CPUID,
                 &raw const conf as *mut c_void,
@@ -577,7 +603,7 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn vcpu_inject(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         vector: u8,
     ) -> i32 {
@@ -592,7 +618,7 @@ impl HypervisorBackend for NvmmBackend {
             u: NvmmX64EventUnion { pad: [0; 8] },
         };
         unsafe { *event_ptr = event };
-        let ret = unsafe { nvmm_vcpu_inject(&raw mut *mach.0, &raw mut *vcpu.0) };
+        let ret = unsafe { nvmm_vcpu_inject(mach.as_ptr(), &raw mut *vcpu.0) };
         if ret != 0 {
             log::debug!("VMM: nvmm_vcpu_inject failed: {ret}");
         } else {
@@ -601,8 +627,8 @@ impl HypervisorBackend for NvmmBackend {
         ret
     }
 
-    unsafe fn vcpu_dump(&self, mach: &mut Self::MachineHandle, vcpu: &mut Self::VcpuHandle) {
-        unsafe { nvmm_vcpu_dump(&raw mut *mach.0, &raw mut *vcpu.0) }
+    unsafe fn vcpu_dump(&self, mach: &Self::MachineHandle, vcpu: &mut Self::VcpuHandle) {
+        unsafe { nvmm_vcpu_dump(mach.as_ptr(), &raw mut *vcpu.0) }
     }
 
     fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>> {
@@ -710,11 +736,11 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn request_interrupt_window(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> Result<()> {
         use crate::system::nvmm::sys::{NVMM_INTWIN_INT, nvmm_vcpu_intwin};
-        let ret = unsafe { nvmm_vcpu_intwin(&raw mut *mach.0, &raw mut *vcpu.0, NVMM_INTWIN_INT) };
+        let ret = unsafe { nvmm_vcpu_intwin(mach.as_ptr(), &raw mut *vcpu.0, NVMM_INTWIN_INT) };
         if ret == 0 {
             log::debug!("VMM: Backend requested interrupt window (type=INT)");
             Ok(())
@@ -726,14 +752,13 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn vlapic_read(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         reg: u64,
     ) -> Result<u64> {
         use crate::system::nvmm::sys::nvmm_vlapic_read;
         let mut val = 0;
-        let ret =
-            unsafe { nvmm_vlapic_read(&raw mut *mach.0, &raw mut *vcpu.0, reg, &raw mut val) };
+        let ret = unsafe { nvmm_vlapic_read(mach.as_ptr(), &raw mut *vcpu.0, reg, &raw mut val) };
         if ret == 0 {
             Ok(val)
         } else {
@@ -743,13 +768,13 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn vlapic_write(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
         reg: u64,
         val: u64,
     ) -> Result<()> {
         use crate::system::nvmm::sys::nvmm_vlapic_write;
-        let ret = unsafe { nvmm_vlapic_write(&raw mut *mach.0, &raw mut *vcpu.0, reg, val) };
+        let ret = unsafe { nvmm_vlapic_write(mach.as_ptr(), &raw mut *vcpu.0, reg, val) };
         if ret == 0 {
             Ok(())
         } else {
@@ -757,10 +782,10 @@ impl HypervisorBackend for NvmmBackend {
         }
     }
 
-    unsafe fn vioapic_read(&self, mach: &mut Self::MachineHandle, reg: u32) -> Result<u64> {
+    unsafe fn vioapic_read(&self, mach: &Self::MachineHandle, reg: u32) -> Result<u64> {
         use crate::system::nvmm::sys::nvmm_vioapic_read;
         let mut val = 0;
-        let ret = unsafe { nvmm_vioapic_read(&raw mut *mach.0, reg, &raw mut val) };
+        let ret = unsafe { nvmm_vioapic_read(mach.as_ptr(), reg, &raw mut val) };
         if ret == 0 {
             Ok(val)
         } else {
@@ -770,12 +795,12 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn vioapic_write(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         reg: u32,
         val: u64,
     ) -> Result<()> {
         use crate::system::nvmm::sys::nvmm_vioapic_write;
-        let ret = unsafe { nvmm_vioapic_write(&raw mut *mach.0, reg, val) };
+        let ret = unsafe { nvmm_vioapic_write(mach.as_ptr(), reg, val) };
         if ret == 0 {
             Ok(())
         } else {
@@ -783,10 +808,10 @@ impl HypervisorBackend for NvmmBackend {
         }
     }
 
-    unsafe fn vpic_read(&self, mach: &mut Self::MachineHandle, port: u32) -> Result<u8> {
+    unsafe fn vpic_read(&self, mach: &Self::MachineHandle, port: u32) -> Result<u8> {
         use crate::system::nvmm::sys::nvmm_vpic_read;
         let mut val = 0;
-        let ret = unsafe { nvmm_vpic_read(&raw mut *mach.0, port, &raw mut val) };
+        let ret = unsafe { nvmm_vpic_read(mach.as_ptr(), port, &raw mut val) };
         if ret == 0 {
             Ok(val)
         } else {
@@ -794,9 +819,9 @@ impl HypervisorBackend for NvmmBackend {
         }
     }
 
-    unsafe fn vpic_write(&self, mach: &mut Self::MachineHandle, port: u32, val: u8) -> Result<()> {
+    unsafe fn vpic_write(&self, mach: &Self::MachineHandle, port: u32, val: u8) -> Result<()> {
         use crate::system::nvmm::sys::nvmm_vpic_write;
-        let ret = unsafe { nvmm_vpic_write(&raw mut *mach.0, port, val) };
+        let ret = unsafe { nvmm_vpic_write(mach.as_ptr(), port, val) };
         if ret == 0 {
             Ok(())
         } else {
@@ -806,12 +831,12 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn vioapic_set_irq(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         irq: i32,
         level: bool,
     ) -> Result<()> {
         use crate::system::nvmm::sys::nvmm_vioapic_set_irq;
-        let ret = unsafe { nvmm_vioapic_set_irq(&raw mut *mach.0, irq, level) };
+        let ret = unsafe { nvmm_vioapic_set_irq(mach.as_ptr(), irq, level) };
         if ret == 0 {
             Ok(())
         } else {
@@ -821,12 +846,12 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn vpic_set_irq(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         irq: i32,
         level: bool,
     ) -> Result<()> {
         use crate::system::nvmm::sys::nvmm_vpic_set_irq;
-        let ret = unsafe { nvmm_vpic_set_irq(&raw mut *mach.0, irq, level) };
+        let ret = unsafe { nvmm_vpic_set_irq(mach.as_ptr(), irq, level) };
         if ret == 0 {
             Ok(())
         } else {
@@ -836,12 +861,12 @@ impl HypervisorBackend for NvmmBackend {
 
     unsafe fn vlapic_msi(
         &self,
-        mach: &mut Self::MachineHandle,
+        mach: &Self::MachineHandle,
         addr: u64,
         data: u32,
     ) -> Result<()> {
         use crate::system::nvmm::sys::nvmm_vlapic_msi;
-        let ret = unsafe { nvmm_vlapic_msi(&raw mut *mach.0, addr, data) };
+        let ret = unsafe { nvmm_vlapic_msi(mach.as_ptr(), addr, data) };
         if ret == 0 {
             Ok(())
         } else {
@@ -849,6 +874,9 @@ impl HypervisorBackend for NvmmBackend {
         }
     }
 }
+
+#[cfg(test)]
+pub type CpuidConfigEntry = (u32, u32, u32, u32, u32);
 
 #[cfg(test)]
 pub struct MockBackend {
@@ -859,6 +887,11 @@ pub struct MockBackend {
         >,
     >,
     pub msi_log: std::sync::Mutex<Vec<(u64, u32)>>,
+    pub gpa_map_log: std::sync::Mutex<Vec<(u64, usize, i32)>>,
+    pub host_cpuids: std::sync::Mutex<Vec<NvmmCpuidEntry>>,
+    /// Recorded `(leaf, set_eax, set_ebx, set_ecx, set_edx)` tuples from `configure_cpuid`.
+    pub cpuid_config_log: std::sync::Mutex<Vec<CpuidConfigEntry>>,
+    pub vlapic_writes: std::sync::Mutex<Vec<(u64, u64)>>,
 }
 
 #[cfg(test)]
@@ -874,6 +907,10 @@ impl MockBackend {
         Self {
             run_behaviors: std::sync::Mutex::new(std::collections::VecDeque::new()),
             msi_log: std::sync::Mutex::new(Vec::new()),
+            gpa_map_log: std::sync::Mutex::new(Vec::new()),
+            host_cpuids: std::sync::Mutex::new(Vec::new()),
+            cpuid_config_log: std::sync::Mutex::new(Vec::new()),
+            vlapic_writes: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -897,25 +934,29 @@ impl HypervisorBackend for MockBackend {
         NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() }))
     }
 
-    unsafe fn machine_destroy(&self, _mach: &mut Self::MachineHandle) -> i32 {
+    unsafe fn machine_destroy(&self, _mach: &Self::MachineHandle) -> i32 {
         0
     }
-    unsafe fn hva_map(&self, _mach: &mut Self::MachineHandle, _hva: usize, _size: usize) -> i32 {
+    unsafe fn hva_map(&self, _mach: &Self::MachineHandle, _hva: usize, _size: usize) -> i32 {
         0
     }
     unsafe fn gpa_map(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _hva: usize,
-        _gpa: u64,
-        _size: usize,
-        _flags: i32,
+        gpa: u64,
+        size: usize,
+        flags: i32,
     ) -> i32 {
+        self.gpa_map_log
+            .lock()
+            .expect("Poisoned gpa_map_log lock")
+            .push((gpa, size, flags));
         0
     }
     unsafe fn vcpu_create(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _cpuid: NvmmCpuid,
         _vcpu: &mut Self::VcpuHandle,
     ) -> i32 {
@@ -923,14 +964,14 @@ impl HypervisorBackend for MockBackend {
     }
     unsafe fn vcpu_destroy(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
     ) -> i32 {
         0
     }
     unsafe fn vcpu_run(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> Result<VmExit> {
         let mut behaviors = self.run_behaviors.lock().expect("Poisoned lock");
@@ -944,8 +985,6 @@ impl HypervisorBackend for MockBackend {
                         // For mock, returning error or interrupted
                         return Ok(VmExit::Interrupted); // Simplified
                     }
-                    // For mock, we should interpret the exit struct set by behavior?
-                    // But here behavior returns i32.
                     // Parse the exit struct
                     Ok(parse_nvmm_exit(&*exit_ptr, None))
                 } else {
@@ -958,7 +997,7 @@ impl HypervisorBackend for MockBackend {
     }
     unsafe fn get_vcpu_state(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
         _flags: u64,
     ) -> Result<NvmmX64State> {
@@ -967,7 +1006,7 @@ impl HypervisorBackend for MockBackend {
 
     unsafe fn set_vcpu_state(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
         _state: &NvmmX64State,
         _flags: u64,
@@ -977,36 +1016,44 @@ impl HypervisorBackend for MockBackend {
 
     unsafe fn configure_cpuid(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
-        _leaf: u32,
-        _set_eax: u32,
-        _set_ebx: u32,
-        _set_ecx: u32,
-        _set_edx: u32,
+        leaf: u32,
+        set_eax: u32,
+        set_ebx: u32,
+        set_ecx: u32,
+        set_edx: u32,
         _del_eax: u32,
         _del_ebx: u32,
         _del_ecx: u32,
         _del_edx: u32,
     ) -> Result<()> {
+        self.cpuid_config_log
+            .lock()
+            .expect("Poisoned cpuid_config_log lock")
+            .push((leaf, set_eax, set_ebx, set_ecx, set_edx));
         Ok(())
     }
     unsafe fn vcpu_inject(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
         _vector: u8,
     ) -> i32 {
         0
     }
-    unsafe fn vcpu_dump(&self, _mach: &mut Self::MachineHandle, _vcpu: &mut Self::VcpuHandle) {}
+    unsafe fn vcpu_dump(&self, _mach: &Self::MachineHandle, _vcpu: &mut Self::VcpuHandle) {}
     fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>> {
-        Ok(vec![])
+        Ok(self
+            .host_cpuids
+            .lock()
+            .expect("Poisoned host_cpuids lock")
+            .clone())
     }
 
     unsafe fn request_interrupt_window(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
     ) -> Result<()> {
         Ok(())
@@ -1014,7 +1061,7 @@ impl HypervisorBackend for MockBackend {
 
     unsafe fn vlapic_read(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
         _reg: u64,
     ) -> Result<u64> {
@@ -1023,34 +1070,38 @@ impl HypervisorBackend for MockBackend {
 
     unsafe fn vlapic_write(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
-        _reg: u64,
-        _val: u64,
+        reg: u64,
+        val: u64,
     ) -> Result<()> {
+        self.vlapic_writes
+            .lock()
+            .expect("Poisoned vlapic_writes lock")
+            .push((reg, val));
         Ok(())
     }
 
-    unsafe fn vioapic_read(&self, _mach: &mut Self::MachineHandle, _reg: u32) -> Result<u64> {
+    unsafe fn vioapic_read(&self, _mach: &Self::MachineHandle, _reg: u32) -> Result<u64> {
         Ok(0)
     }
 
     unsafe fn vioapic_write(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _reg: u32,
         _val: u64,
     ) -> Result<()> {
         Ok(())
     }
 
-    unsafe fn vpic_read(&self, _mach: &mut Self::MachineHandle, _port: u32) -> Result<u8> {
+    unsafe fn vpic_read(&self, _mach: &Self::MachineHandle, _port: u32) -> Result<u8> {
         Ok(0)
     }
 
     unsafe fn vpic_write(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _port: u32,
         _val: u8,
     ) -> Result<()> {
@@ -1059,7 +1110,7 @@ impl HypervisorBackend for MockBackend {
 
     unsafe fn vioapic_set_irq(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _irq: i32,
         _level: bool,
     ) -> Result<()> {
@@ -1068,7 +1119,7 @@ impl HypervisorBackend for MockBackend {
 
     unsafe fn vpic_set_irq(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         _irq: i32,
         _level: bool,
     ) -> Result<()> {
@@ -1077,7 +1128,7 @@ impl HypervisorBackend for MockBackend {
 
     unsafe fn vlapic_msi(
         &self,
-        _mach: &mut Self::MachineHandle,
+        _mach: &Self::MachineHandle,
         addr: u64,
         data: u32,
     ) -> Result<()> {

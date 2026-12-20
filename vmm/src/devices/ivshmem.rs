@@ -85,14 +85,22 @@ impl IvshmemHostBacking {
     /// Map this backing region into the VM's hypervisor address space at `gpa` (`NVMM_PROT_READ |
     /// NVMM_PROT_WRITE`). On RenkuOS, queries `area_for()` after `nvmm_hva_map` so peer processes
     /// (`rsl-gui`) can `clone_area()` the exact shared `VMCache`.
+    ///
+    /// # Security Note (RenkuOS `B_CLONEABLE_AREA` Trust Model)
+    /// Haiku/RenkuOS `vm_clone_area()` requires `B_CLONEABLE_AREA` on the source `VMArea` to share
+    /// pages across teams (`rsl-gui`). Setting `B_CLONEABLE_AREA` permits any local team on the
+    /// host to clone the area if it learns the `area_id`; this relies on RenkuOS's single-user
+    /// (`uid=0`) desktop trust model where all local host teams share the same user privilege
+    /// domain. The guest EPT/NPT mapping is strictly `PROT_READ | PROT_WRITE` (never executable).
     pub fn map_into_machine<B: HypervisorBackend>(
         &mut self,
         machine: &mut Machine<B>,
         gpa: u64,
     ) -> Result<Option<i32>> {
         // SAFETY: `self.ptr` is page-aligned anonymous mmap of `self.size` bytes owned by `Machine`.
-        // prot = 3 (PROT_READ | PROT_WRITE; never executable for a framebuffer!)
-        unsafe { machine.map_raw_memory(self.ptr as usize, gpa, self.size, 3)? };
+        // prot = PROT_READ | PROT_WRITE (3); never executable for a framebuffer!
+        let guest_prot = libc::PROT_READ | libc::PROT_WRITE;
+        unsafe { machine.map_raw_memory(self.ptr as usize, gpa, self.size, guest_prot)? };
 
         #[cfg(target_os = "haiku")]
         {
@@ -267,14 +275,32 @@ mod tests {
     #[test]
     fn test_ivshmem_host_backing_maps_into_mock_machine() {
         let backend = Arc::new(MockBackend::new());
-        let raw =
-            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() }));
-        let mut machine = Machine::new(raw, backend);
+        let raw = unsafe { crate::system::backend::NvmmMachineHandle::zeroed() };
+        let mut machine = Machine::new(raw, backend.clone());
         let mut backing = IvshmemHostBacking::new(64 * 1024).expect("alloc ivshmem");
         let area = backing
             .map_into_machine(&mut machine, IVSHMEM_BAR2_GPA)
             .expect("map ivshmem");
         assert_eq!(backing.size(), 64 * 1024);
         assert!(area.is_none()); // Mock/Linux host
+    }
+
+    #[test]
+    fn test_ivshmem_guest_mapping_is_non_executable() {
+        let backend = Arc::new(MockBackend::new());
+        let raw = unsafe { crate::system::backend::NvmmMachineHandle::zeroed() };
+        let mut machine = Machine::new(raw, backend.clone());
+        let mut backing = IvshmemHostBacking::new(64 * 1024).expect("alloc ivshmem");
+        backing
+            .map_into_machine(&mut machine, IVSHMEM_BAR2_GPA)
+            .expect("map ivshmem");
+
+        let maps = backend.gpa_map_log.lock().unwrap();
+        assert_eq!(maps.len(), 1);
+        let (gpa, size, prot) = maps[0];
+        assert_eq!(gpa, IVSHMEM_BAR2_GPA);
+        assert_eq!(size, 64 * 1024);
+        assert_eq!(prot, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(prot & libc::PROT_EXEC, 0, "IVSHMEM must never be executable");
     }
 }

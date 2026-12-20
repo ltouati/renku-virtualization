@@ -3,7 +3,7 @@ use vm_device::MutDevicePio;
 use vm_device::bus::PioAddress;
 
 pub struct Pic<B: HypervisorBackend> {
-    machine: *mut B::MachineHandle,
+    machine: *const B::MachineHandle,
     backend: std::sync::Arc<B>,
 }
 
@@ -11,7 +11,12 @@ unsafe impl<B: HypervisorBackend> Send for Pic<B> {}
 unsafe impl<B: HypervisorBackend> Sync for Pic<B> {}
 
 impl<B: HypervisorBackend> Pic<B> {
-    pub fn new(machine: *mut B::MachineHandle, backend: std::sync::Arc<B>) -> Self {
+    /// Construct a `Pic` device backed by a raw hypervisor machine handle.
+    ///
+    /// # Safety
+    /// `machine` must be non-null and remain valid (pinned in memory) for the entire lifetime
+    /// of `Self` and any clones/threads holding references to `Self`.
+    pub unsafe fn new(machine: *const B::MachineHandle, backend: std::sync::Arc<B>) -> Self {
         Pic { machine, backend }
     }
 
@@ -20,17 +25,17 @@ impl<B: HypervisorBackend> Pic<B> {
         unsafe {
             let _ = self
                 .backend
-                .vpic_set_irq(&mut *self.machine, i32::from(irq), level);
+                .vpic_set_irq(&*self.machine, i32::from(irq), level);
             let _ = self
                 .backend
-                .vioapic_set_irq(&mut *self.machine, i32::from(irq), level);
+                .vioapic_set_irq(&*self.machine, i32::from(irq), level);
         }
     }
 
     pub fn send_msi(&self, addr: u64, data: u32) {
         log::debug!("PIC/vLAPIC: send_msi(addr={addr:#x}, data={data:#x})");
         unsafe {
-            if let Err(e) = self.backend.vlapic_msi(&mut *self.machine, addr, data) {
+            if let Err(e) = self.backend.vlapic_msi(&*self.machine, addr, data) {
                 log::warn!("nvmm_vlapic_msi({addr:#x}, {data:#x}) failed: {e}");
             }
         }
@@ -57,7 +62,7 @@ impl<B: HypervisorBackend> MutDevicePio for Pic<B> {
         }
         let port = base.0 + offset;
         unsafe {
-            if let Ok(val) = self.backend.vpic_read(&mut *self.machine, u32::from(port)) {
+            if let Ok(val) = self.backend.vpic_read(&*self.machine, u32::from(port)) {
                 data[0] = val;
             }
         }
@@ -70,9 +75,7 @@ impl<B: HypervisorBackend> MutDevicePio for Pic<B> {
         let val = data[0];
         let port = base.0 + offset;
         unsafe {
-            let _ = self
-                .backend
-                .vpic_write(&mut *self.machine, u32::from(port), val);
+            let _ = self.backend.vpic_write(&*self.machine, u32::from(port), val);
         }
     }
 }

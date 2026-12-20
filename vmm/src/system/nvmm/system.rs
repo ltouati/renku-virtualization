@@ -1,5 +1,5 @@
 use crate::system::backend::{NvmmBackend, NvmmMachineHandle};
-use crate::system::nvmm::sys::{NvmmMachine, nvmm_init, nvmm_machine_create};
+use crate::system::nvmm::sys::{nvmm_init, nvmm_machine_create};
 use crate::system::{Machine, VmmSystem};
 use anyhow::Result;
 use log::debug;
@@ -31,18 +31,19 @@ impl VmmSystem for NVMMSystem {
     type Backend = NvmmBackend;
 
     fn create_machine(&self) -> Result<Machine<NvmmBackend>> {
-        // Allocate zeroed NvmmMachine on heap/Box
-        let mut raw_box = Box::new(unsafe { std::mem::zeroed::<NvmmMachine>() });
+        // Allocate pinned UnsafeCell<NvmmMachine> on the heap so its address never moves
+        // and concurrent FFI calls can pass `handle.as_ptr()` without `&mut` aliasing.
+        let handle = unsafe { NvmmMachineHandle::zeroed() };
 
         unsafe {
             debug!("Calling nvmm_machine_create...");
-            let ret = nvmm_machine_create(&raw mut *raw_box);
+            let ret = nvmm_machine_create(handle.as_ptr());
             debug!("nvmm_machine_create returned: {ret}");
             if ret != 0 {
                 return Err(io::Error::last_os_error().into());
             }
         }
 
-        Ok(Machine::new(NvmmMachineHandle(raw_box), Arc::new(NvmmBackend)))
+        Ok(Machine::new(handle, Arc::new(NvmmBackend)))
     }
 }

@@ -4,7 +4,6 @@ use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::Vcpu;
 use anyhow::{Result, anyhow};
 use log::debug;
-use std::cell::UnsafeCell;
 use std::io;
 use std::sync::{Arc, RwLock};
 use vm_device::device_manager::IoManager;
@@ -14,7 +13,7 @@ use vm_memory::{
 
 /// A Virtual Machine instance.
 pub struct Machine<B: HypervisorBackend> {
-    pub(crate) raw: UnsafeCell<B::MachineHandle>,
+    pub(crate) raw: B::MachineHandle,
     pub device_mgr: Arc<RwLock<IoManager>>,
     pub(crate) backend: Arc<B>,
     /// Retained references to mapped guest memory so `Machine::drop` always runs
@@ -30,7 +29,7 @@ impl<B: HypervisorBackend> Drop for Machine<B> {
         if let Ok(mut mgr) = self.device_mgr.write() {
             *mgr = IoManager::new();
         }
-        unsafe { self.backend.machine_destroy(self.raw.get_mut()) };
+        unsafe { self.backend.machine_destroy(&self.raw) };
     }
 }
 
@@ -41,7 +40,7 @@ impl<B: HypervisorBackend> Machine<B> {
     #[must_use]
     pub fn new(raw: B::MachineHandle, backend: Arc<B>) -> Self {
         Self {
-            raw: UnsafeCell::new(raw),
+            raw,
             device_mgr: Arc::new(RwLock::new(IoManager::new())),
             backend,
             mapped_guest_mem: Vec::new(),
@@ -49,19 +48,15 @@ impl<B: HypervisorBackend> Machine<B> {
         }
     }
 
-    pub(crate) fn raw_ptr(&self) -> *mut B::MachineHandle {
-        self.raw.get()
+    pub(crate) fn raw_ptr(&self) -> *const B::MachineHandle {
+        &raw const self.raw
     }
 
     pub fn create_vcpu(&self, id: u32) -> Result<Vcpu<'_, B>> {
         let mut vcpu_handle = self.backend.create_vcpu_handle();
 
         debug!("Calling nvmm_vcpu_create(id={id})...");
-        if unsafe {
-            self.backend
-                .vcpu_create(&mut *self.raw.get(), id, &mut vcpu_handle)
-        } != 0
-        {
+        if unsafe { self.backend.vcpu_create(&self.raw, id, &mut vcpu_handle) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
         Ok(Vcpu {
@@ -93,18 +88,14 @@ impl<B: HypervisorBackend> Machine<B> {
 
             // Register HVA
             debug!("Calling nvmm_hva_map...");
-            if unsafe {
-                self.backend
-                    .hva_map(self.raw.get_mut(), host_ptr as usize, size)
-            } != 0
-            {
+            if unsafe { self.backend.hva_map(&self.raw, host_ptr as usize, size) } != 0 {
                 return Err(io::Error::last_os_error().into());
             }
             // Map to GPA
             debug!("Calling nvmm_gpa_map...");
             if unsafe {
                 self.backend
-                    .gpa_map(self.raw.get_mut(), host_ptr as usize, base, size, 7)
+                    .gpa_map(&self.raw, host_ptr as usize, base, size, 7)
             } != 0
             {
                 return Err(io::Error::last_os_error().into());
@@ -126,14 +117,10 @@ impl<B: HypervisorBackend> Machine<B> {
         size: usize,
         prot: i32,
     ) -> Result<()> {
-        if unsafe { self.backend.hva_map(self.raw.get_mut(), hva, size) } != 0 {
+        if unsafe { self.backend.hva_map(&self.raw, hva, size) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
-        if unsafe {
-            self.backend
-                .gpa_map(self.raw.get_mut(), hva, gpa, size, prot)
-        } != 0
-        {
+        if unsafe { self.backend.gpa_map(&self.raw, hva, gpa, size, prot) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
         Ok(())

@@ -13,7 +13,7 @@ use crate::system::backend::HypervisorBackend;
 use std::sync::Arc;
 
 pub struct Ioapic<B: HypervisorBackend> {
-    machine: *mut B::MachineHandle,
+    machine: *const B::MachineHandle,
     backend: Arc<B>,
     ioregsel: u8,
     pub interrupt_evt: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -23,8 +23,13 @@ unsafe impl<B: HypervisorBackend> Send for Ioapic<B> {}
 unsafe impl<B: HypervisorBackend> Sync for Ioapic<B> {}
 
 impl<B: HypervisorBackend> Ioapic<B> {
+    /// Construct an `Ioapic` device backed by a raw hypervisor machine handle.
+    ///
+    /// # Safety
+    /// `machine` must be non-null and remain valid (pinned in memory) for the entire lifetime
+    /// of `Self` and any clones/threads holding references to `Self`.
     #[must_use]
-    pub fn new(machine: *mut B::MachineHandle, backend: Arc<B>) -> Self {
+    pub unsafe fn new(machine: *const B::MachineHandle, backend: Arc<B>) -> Self {
         Self {
             machine,
             backend,
@@ -53,7 +58,7 @@ impl<B: HypervisorBackend> Ioapic<B> {
     fn read_register(&self) -> u32 {
         unsafe {
             self.backend
-                .vioapic_read(&mut *self.machine, u32::from(self.ioregsel))
+                .vioapic_read(&*self.machine, u32::from(self.ioregsel))
                 .unwrap_or(0) as u32
         }
     }
@@ -61,7 +66,7 @@ impl<B: HypervisorBackend> Ioapic<B> {
     fn write_register(&mut self, val: u32) {
         unsafe {
             let _ = self.backend.vioapic_write(
-                &mut *self.machine,
+                &*self.machine,
                 u32::from(self.ioregsel),
                 u64::from(val),
             );
@@ -71,7 +76,7 @@ impl<B: HypervisorBackend> Ioapic<B> {
     pub fn set_irq(&mut self, irq: usize, level: bool) {
         unsafe {
             let _ = self.backend.vioapic_set_irq(
-                &mut *self.machine,
+                &*self.machine,
                 i32::try_from(irq).unwrap_or(0),
                 level,
             );
@@ -115,7 +120,7 @@ impl<B: HypervisorBackend> MutDeviceMmio for Ioapic<B> {
             IOWIN_OFF => self.write_register(val),
             EOIR_OFF => unsafe {
                 let _ = self.backend.vioapic_write(
-                    &mut *self.machine,
+                    &*self.machine,
                     EOIR_OFF as u32,
                     u64::from(val & 0xFF),
                 );

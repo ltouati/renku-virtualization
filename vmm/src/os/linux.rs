@@ -16,7 +16,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 use vm_device::MutDevicePio;
@@ -28,7 +28,7 @@ use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 use crate::devices::acpi_pm::AcpiPm;
 use crate::devices::cmos::Cmos;
 use crate::devices::i8042::I8042Wrapper;
-use crate::devices::lapic::{self, Lapic};
+use crate::devices::lapic;
 use crate::devices::pci::PciHost;
 use crate::devices::pic::Pic;
 
@@ -685,12 +685,14 @@ impl Linux64Guest {
         let device_mgr_shared = vcpus[0].machine.device_mgr.clone();
         let bsp_injector = vcpus[0].injector();
 
-        let ioapic = Arc::new(Mutex::new(crate::devices::ioapic::Ioapic::new(
-            mach_ptr,
-            backend.clone(),
-        )));
+        // SAFETY: `vcpus[0].machine` outlives `Linux64Guest::run()`, and `ShutdownGuard::drop`
+        // joins all helper threads and clears `device_mgr` before `run()` returns.
+        let ioapic = Arc::new(Mutex::new(unsafe {
+            crate::devices::ioapic::Ioapic::new(mach_ptr, backend.clone())
+        }));
         ioapic.lock().expect("Poisoned").set_id(IOAPIC_ID);
-        let pic = Arc::new(Mutex::new(Pic::new(mach_ptr, backend.clone())));
+        // SAFETY: Same lifetime invariant as `ioapic` above.
+        let pic = Arc::new(Mutex::new(unsafe { Pic::new(mach_ptr, backend.clone()) }));
 
         // PIT is handled in-kernel by nvmm_vpit (nvmm_vpit.c). No userspace device needed.
 
@@ -705,11 +707,18 @@ impl Linux64Guest {
         )));
         serial.lock().unwrap().set_injector(bsp_injector.clone());
 
-        // Shared shutdown flag for cleanly stopping helper & AP threads when Linux64Guest::run exits.
+        // Shared shutdown flag & condvar for cleanly stopping and joining all helper & AP
+        // threads (and clearing `device_mgr`) before `Linux64Guest::run` returns.
         let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let _shutdown_guard = ShutdownGuard {
+        let shutdown_cv = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut shutdown_guard = ShutdownGuard {
             flag: shutdown_flag.clone(),
+            shutdown_cv: shutdown_cv.clone(),
             smp: smp.clone(),
+            device_mgr: device_mgr_shared.clone(),
+            signal_handle: None,
+            stdio_wake_write_fd: None,
+            helper_threads: Vec::new(),
         };
 
         // CMOS/RTC with real time and memory size info
@@ -727,23 +736,39 @@ impl Linux64Guest {
             .expect("Poisoned")
             .set_injector(bsp_injector.clone());
 
-        // Spawn a background thread to generate 1-second RTC ticks if UIE or PIE is enabled
+        // Spawn a background thread to generate 1-second RTC ticks if UIE or PIE is enabled.
+        // Uses Condvar::wait_timeout so shutdown wakes and joins it immediately.
         let cmos_thread = cmos.clone();
         let cmos_stop = shutdown_flag.clone();
-        std::thread::Builder::new()
+        let cmos_cv = shutdown_cv.clone();
+        let cmos_handle = std::thread::Builder::new()
             .name("vmm-cmos-rtc".to_string())
             .spawn(move || {
-                while !cmos_stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(1000));
-                    if cmos_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Ok(mut c) = cmos_thread.lock() {
-                        c.tick_seconds();
+                let (lock, cvar) = &*cmos_cv;
+                let mut stopped = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                while !*stopped && !cmos_stop.load(Ordering::Acquire) {
+                    let res = cvar.wait_timeout(stopped, std::time::Duration::from_millis(1000));
+                    match res {
+                        Ok((guard, wait_res)) => {
+                            stopped = guard;
+                            if *stopped || cmos_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if wait_res.timed_out()
+                                && let Ok(mut c) = cmos_thread.lock()
+                            {
+                                c.tick_seconds();
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
             })
             .expect("failed to spawn vmm-cmos-rtc");
+        shutdown_guard.helper_threads.push(cmos_handle);
 
         let debug_port = Arc::new(Mutex::new(DebugPort));
         let reset_evt = Arc::new(AtomicBool::new(false));
@@ -1403,11 +1428,16 @@ impl Linux64Guest {
             let injector_input = bsp_injector.clone();
             let input_stop = shutdown_flag.clone();
 
-            thread::Builder::new()
+            let input_handle = thread::Builder::new()
                 .name("vmm-input-loop".to_string())
                 .spawn(move || {
-                    while let Ok(data) = rx.recv() {
-                        if data.is_empty() || input_stop.load(Ordering::Relaxed) {
+                    while !input_stop.load(Ordering::Acquire) {
+                        let data = match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                            Ok(d) => d,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+                        if data.is_empty() || input_stop.load(Ordering::Acquire) {
                             continue;
                         }
 
@@ -1419,7 +1449,7 @@ impl Linux64Guest {
 
                         debug!("Queueing Input: {data:?}");
                         for &b in &data {
-                            while !input_stop.load(Ordering::Relaxed) {
+                            while !input_stop.load(Ordering::Acquire) {
                                 let Ok(mut guard) = serial_in.lock() else {
                                     return;
                                 };
@@ -1435,94 +1465,185 @@ impl Linux64Guest {
                     }
                 })
                 .expect("failed to spawn vmm-input-loop");
+            shutdown_guard.helper_threads.push(input_handle);
         }
 
         if use_stdio {
             // Handle SIGINT/SIGTERM cleanly via shutdown_flag (not process::exit) so RawMode::drop
             // always restores host termios. SIGHUP debug dumps are owned by vmm-cli/main.rs.
-            let smp_sig = smp.clone();
-            let sig_stop = shutdown_flag.clone();
-            thread::Builder::new()
-                .name("vmm-signal-handler".to_string())
-                .spawn(move || {
-                    let Ok(mut signals) = signal_hook::iterator::Signals::new([
-                        signal_hook::consts::SIGINT,
-                        signal_hook::consts::SIGTERM,
-                    ]) else {
-                        error!("Failed to register SIGINT/SIGTERM handler");
-                        return;
-                    };
-                    if let Some(sig) = signals.forever().next() {
-                        info!("Received signal {sig}, requesting clean VM shutdown...");
-                        sig_stop.store(true, Ordering::SeqCst);
-                        smp_sig.wake_all_for_shutdown();
-                    }
-                })
-                .expect("failed to spawn vmm-signal-handler");
+            match signal_hook::iterator::Signals::new([
+                signal_hook::consts::SIGINT,
+                signal_hook::consts::SIGTERM,
+            ]) {
+                Ok(mut signals) => {
+                    shutdown_guard.signal_handle = Some(signals.handle());
+                    let smp_sig = smp.clone();
+                    let sig_stop = shutdown_flag.clone();
+                    let sig_handle = thread::Builder::new()
+                        .name("vmm-signal-handler".to_string())
+                        .spawn(move || {
+                            if let Some(sig) = signals.forever().next() {
+                                info!("Received signal {sig}, requesting clean VM shutdown...");
+                                sig_stop.store(true, Ordering::SeqCst);
+                                smp_sig.wake_all_for_shutdown();
+                            }
+                        })
+                        .expect("failed to spawn vmm-signal-handler");
+                    shutdown_guard.helper_threads.push(sig_handle);
+                }
+                Err(e) => {
+                    error!("Failed to register SIGINT/SIGTERM handler: {e}");
+                }
+            }
         }
 
         if use_stdio {
-            let injector_stdio = bsp_injector.clone();
-            let smp_stdio = smp.clone();
-            let stdio_stop = shutdown_flag.clone();
-            thread::Builder::new()
-                .name("vmm-stdio-input".to_string())
-                .spawn(move || {
-                    let mut buffer = [0u8; 256];
-                    let mut escape_pending = false;
-                    let enqueue_byte = |b: u8| -> bool {
-                        while !stdio_stop.load(Ordering::Relaxed) {
-                            let Ok(mut guard) = serial_in.lock() else {
-                                return false;
-                            };
-                            let ok = guard.try_enqueue(b);
-                            drop(guard);
-                            if ok {
-                                let _ = injector_stdio.kick();
-                                return true;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
+            let mut wake_fds = [-1 as libc::c_int; 2];
+            if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } == 0 {
+                unsafe {
+                    for &fd in &wake_fds {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0 {
+                            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
                         }
-                        false
-                    };
-                    while !stdio_stop.load(Ordering::Relaxed) {
-                        match io::stdin().read(&mut buffer) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                for b in buffer.into_iter().take(n) {
-                                    // QEMU-style escape chord in raw mode (since ISIG is off):
-                                    // Ctrl-A x -> clean VMM exit, Ctrl-A a -> send literal Ctrl-A
-                                    if escape_pending {
-                                        escape_pending = false;
-                                        match b {
-                                            b'x' | b'X' => {
-                                                info!("VMM: Escape chord (Ctrl-A x) requested shutdown");
-                                                stdio_stop.store(true, Ordering::SeqCst);
-                                                smp_stdio.wake_all_for_shutdown();
-                                                return;
-                                            }
-                                            b'a' => {
-                                                if !enqueue_byte(0x01) {
-                                                    return;
-                                                }
-                                            }
-                                            other => {
-                                                if !enqueue_byte(0x01) || !enqueue_byte(other) {
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    } else if b == 0x01 {
-                                        escape_pending = true;
-                                    } else if !enqueue_byte(b) {
-                                        return;
-                                    }
+                        let fl = libc::fcntl(fd, libc::F_GETFL);
+                        if fl >= 0 {
+                            let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                        }
+                    }
+                }
+                let wake_read_fd = wake_fds[0];
+                shutdown_guard.stdio_wake_write_fd = Some(wake_fds[1]);
+
+                let injector_stdio = bsp_injector.clone();
+                let smp_stdio = smp.clone();
+                let stdio_stop = shutdown_flag.clone();
+                let stdio_handle = thread::Builder::new()
+                    .name("vmm-stdio-input".to_string())
+                    .spawn(move || {
+                        struct CloseFd(libc::c_int);
+                        impl Drop for CloseFd {
+                            fn drop(&mut self) {
+                                unsafe {
+                                    libc::close(self.0);
                                 }
                             }
                         }
-                    }
-                })
-                .expect("failed to spawn vmm-stdio-input");
+                        let _wake_read_guard = CloseFd(wake_read_fd);
+
+                        let mut buffer = [0u8; 256];
+                        let mut escape_pending = false;
+                        let enqueue_byte = |b: u8| -> bool {
+                            while !stdio_stop.load(Ordering::Acquire) {
+                                let Ok(mut guard) = serial_in.lock() else {
+                                    return false;
+                                };
+                                let ok = guard.try_enqueue(b);
+                                drop(guard);
+                                if ok {
+                                    let _ = injector_stdio.kick();
+                                    return true;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            false
+                        };
+                        while !stdio_stop.load(Ordering::Acquire) {
+                            let mut pfds = [
+                                libc::pollfd {
+                                    fd: libc::STDIN_FILENO,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: wake_read_fd,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            let poll_ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+                            if poll_ret < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                break;
+                            }
+                            if poll_ret == 0 {
+                                continue;
+                            }
+                            if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR))
+                                != 0
+                                || stdio_stop.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                                break;
+                            }
+                            if (pfds[0].revents & libc::POLLIN) == 0 {
+                                if (pfds[0].revents & libc::POLLHUP) != 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let n = unsafe {
+                                libc::read(
+                                    libc::STDIN_FILENO,
+                                    buffer.as_mut_ptr().cast::<libc::c_void>(),
+                                    buffer.len(),
+                                )
+                            };
+                            if n <= 0 {
+                                if n < 0
+                                    && io::Error::last_os_error().kind()
+                                        == io::ErrorKind::Interrupted
+                                {
+                                    continue;
+                                }
+                                break;
+                            }
+                            for b in buffer.into_iter().take(n as usize) {
+                                // QEMU-style escape chord in raw mode (since ISIG is off):
+                                // Ctrl-A x -> clean VMM exit, Ctrl-A a -> send literal Ctrl-A
+                                if escape_pending {
+                                    escape_pending = false;
+                                    match b {
+                                        b'x' | b'X' => {
+                                            info!(
+                                                "VMM: Escape chord (Ctrl-A x) requested shutdown"
+                                            );
+                                            stdio_stop.store(true, Ordering::SeqCst);
+                                            smp_stdio.wake_all_for_shutdown();
+                                            return;
+                                        }
+                                        b'a' => {
+                                            if !enqueue_byte(0x01) {
+                                                return;
+                                            }
+                                        }
+                                        other => {
+                                            if !enqueue_byte(0x01) || !enqueue_byte(other) {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                } else if b == 0x01 {
+                                    escape_pending = true;
+                                } else if !enqueue_byte(b) {
+                                    return;
+                                }
+                            }
+                        }
+                    })
+                    .expect("failed to spawn vmm-stdio-input");
+                shutdown_guard.helper_threads.push(stdio_handle);
+            } else {
+                error!(
+                    "Failed to create wakeup pipe for vmm-stdio-input: {}",
+                    io::Error::last_os_error()
+                );
+            }
         }
 
         // Install a no-op SIGUSR1 handler so that kick() -> pthread_kill(SIGUSR1)
@@ -1551,15 +1672,13 @@ impl Linux64Guest {
 
         let bsp_result: anyhow::Result<()> = thread::scope(|scope| {
             // Spawn one OS thread per AP (vCPU 1..num_cpus). Each AP parks in WaitForSipi
-            // until the BSP sends INIT + SIPI, then runs its own VcpuRunner and per-vCPU Lapic.
+            // until the BSP sends INIT + SIPI, then runs its own VcpuRunner.
             for ap in aps.iter_mut() {
                 let ap_id = ap.id();
                 let ap_smp = smp.clone();
                 let ap_shutdown = shutdown_flag.clone();
                 let ap_reset_evt = reset_evt.clone();
                 let ap_device_mgr = device_mgr_shared.clone();
-                let ap_ioapic = ioapic.clone();
-                let ap_backend = backend.clone();
                 let ap_guest_mem = guest_mem.clone();
                 let ap_telemetry = self.telemetry.clone();
                 let sig_set = set;
@@ -1576,8 +1695,6 @@ impl Linux64Guest {
                         }
                         if let Err(e) = run_ap_vcpu(
                             ap,
-                            ap_backend,
-                            ap_ioapic,
                             ap_device_mgr,
                             &ap_guest_mem,
                             host_tsc_hz,
@@ -1595,25 +1712,15 @@ impl Linux64Guest {
                     .with_context(|| format!("Failed to spawn AP thread vmm-vcpu-{ap_id}"))?;
             }
 
-            // Prepare BSP (vCPU 0) per-vCPU LAPIC and MSR state (IA32_APIC_BASE BSP bit 8 set)
+            // Prepare BSP (vCPU 0) MSR state (IA32_APIC_BASE BSP bit 8 set)
             let bsp_id = bsp.id();
-            let bsp_lapic = Arc::new(Mutex::new(Lapic::new(
-                mach_ptr,
-                &raw mut bsp.raw,
-                backend.clone(),
-                Some(ioapic.clone()),
-            )));
             let apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x900));
             let apic_base_msr = apic_base.clone();
 
             let guest_mem_handler = guest_mem.clone();
-            let injector_handler = bsp.injector();
             let device_mgr_mem = device_mgr_shared.clone();
             let device_mgr_io = device_mgr_shared.clone();
             let reset_evt_clone = reset_evt.clone();
-            let injector = bsp.injector();
-            let lapic_msr_handle = bsp_lapic.clone();
-            let lapic_mem_handle = bsp_lapic.clone();
             let smp_msr = smp.clone();
             let smp_mem = smp.clone();
             let bsp_telemetry_io = self.telemetry.clone();
@@ -1622,8 +1729,9 @@ impl Linux64Guest {
 
             let mut runner = VcpuRunner::new(bsp)
                 .with_stop_flag(shutdown_flag.clone())
-                .on_msr(move |msr, is_write, val, npc| {
+                .on_msr(move |vcpu, msr, is_write, val, npc| {
                     handle_msr_exit(
+                        vcpu,
                         bsp_id,
                         msr,
                         is_write,
@@ -1632,8 +1740,6 @@ impl Linux64Guest {
                         host_tsc_hz,
                         host_tsc_mhz,
                         guest_mem,
-                        &injector,
-                        &lapic_msr_handle,
                         &apic_base_msr,
                         &smp_msr,
                     )
@@ -1651,8 +1757,9 @@ impl Linux64Guest {
                         bsp_telemetry_io.as_deref(),
                     )
                 })
-                .on_memory(move |gpa, is_write, inst_len, inst_bytes, value| {
+                .on_memory(move |vcpu, gpa, is_write, inst_len, inst_bytes, value| {
                     handle_mmio_exit(
+                        vcpu,
                         bsp_id,
                         gpa,
                         is_write,
@@ -1661,8 +1768,6 @@ impl Linux64Guest {
                         value,
                         &device_mgr_mem,
                         &guest_mem_handler,
-                        &injector_handler,
-                        &lapic_mem_handle,
                         &smp_mem,
                         bsp_telemetry_mem.as_deref(),
                     )
@@ -1887,9 +1992,10 @@ impl Linux64Guest {
                 }
 
                 let exit = runner.run()?;
-                if bsp_injector.take_debug_dump_request()
-                    && let Err(e) =
-                        bsp_injector.dump_debug_state(guest_mem, Some(&self.kernel_path))
+                if runner.vcpu.take_debug_dump_request()
+                    && let Err(e) = runner
+                        .vcpu
+                        .dump_debug_state(guest_mem, Some(&self.kernel_path))
                 {
                     error!("Failed to dump BSP debug state: {e}");
                 }
@@ -1913,21 +2019,53 @@ impl Linux64Guest {
             Ok(())
         });
 
+        // Drop shutdown_guard explicitly to wake & join all helper threads and clear
+        // `device_mgr` before returning to caller (which may immediately drop `vcpus`/`Machine`).
+        drop(shutdown_guard);
         bsp_result
     }
 }
 
 struct ShutdownGuard<B: HypervisorBackend> {
     flag: Arc<AtomicBool>,
+    shutdown_cv: Arc<(Mutex<bool>, Condvar)>,
     smp: Arc<SmpCoordinator<B>>,
+    device_mgr: Arc<RwLock<vm_device::device_manager::IoManager>>,
+    signal_handle: Option<signal_hook::iterator::Handle>,
+    stdio_wake_write_fd: Option<libc::c_int>,
+    helper_threads: Vec<thread::JoinHandle<()>>,
 }
 
 impl<B: HypervisorBackend> Drop for ShutdownGuard<B> {
     fn drop(&mut self) {
         self.flag.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.shutdown_cv;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.signal_handle.take() {
+            handle.close();
+        }
+        if let Some(fd) = self.stdio_wake_write_fd.take() {
+            let byte = 1u8;
+            unsafe {
+                let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+                libc::close(fd);
+            }
+        }
         self.smp.wake_all_for_shutdown();
+        for handle in self.helper_threads.drain(..) {
+            let _ = handle.join();
+        }
+        if let Ok(mut mgr) = self.device_mgr.write() {
+            *mgr = vm_device::device_manager::IoManager::new();
+        }
     }
 }
+
+const MAX_ALLOWED_BASIC_CPUID_LEAF: u32 = 0x16;
+const MAX_ALLOWED_EXT_CPUID_LEAF: u32 = 0x8000_0008;
 
 fn configure_vcpu_cpuid<B: HypervisorBackend>(
     vcpu: &mut Vcpu<'_, B>,
@@ -1937,6 +2075,9 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
 ) -> anyhow::Result<()> {
     let max_cores_minus_one = u32::from(num_cpus.saturating_sub(1));
     vcpu.configure_from_host(|entry| match entry.leaf {
+        0x0 => {
+            entry.eax = entry.eax.min(MAX_ALLOWED_BASIC_CPUID_LEAF);
+        }
         0x6 => {
             // Advertise ARAT (Always Running APIC Timer, EAX bit 2).
             entry.eax = 1 << 2;
@@ -1977,23 +2118,34 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
             entry.ecx = 0;
             entry.edx = 0;
         }
-        // Zero host PMU, RDT/QoS, XSAVE, PT, deterministic address translation, V2 topology,
-        // SVM revision, AMD topology, and SEV/SME leaves so host internals are not exposed.
-        0x0A | 0x0D | 0x0F | 0x10 | 0x14 | 0x18 | 0x1F | 0x8000_000A | 0x8000_001E
-        | 0x8000_001F => {
-            entry.eax = 0;
-            entry.ebx = 0;
-            entry.ecx = 0;
+        0x16 => {
+            entry.eax = host_tsc_mhz;
+            entry.ebx = host_tsc_mhz;
+            entry.ecx = 100;
             entry.edx = 0;
+        }
+        0x8000_0000 => {
+            entry.eax = entry.eax.min(MAX_ALLOWED_EXT_CPUID_LEAF);
         }
         0x8000_0001 => {
             entry.edx &= !(1 << 27); // RDTSCP
             entry.ecx &= !(1 << 2); // SVM
         }
+        0x8000_0002..=0x8000_0007 => {
+            // Processor brand string (0x8000_0002..=0x8000_0004), cache info (0x5, 0x6),
+            // and APM/invariant TSC (0x7).
+        }
         0x8000_0008 => {
             entry.ecx = (entry.ecx & !0xFF) | max_cores_minus_one;
         }
-        _ => {}
+        // Explicit allowlist: zero all unlisted basic and extended leaves so host PMU,
+        // RDT/QoS, XSAVE, PT, SGX, V2 topology, SVM, and SEV/SME internals are never exposed.
+        _ => {
+            entry.eax = 0;
+            entry.ebx = 0;
+            entry.ecx = 0;
+            entry.edx = 0;
+        }
     })?;
 
     vcpu.configure_cpuid(0x15, 0, 0, 0, 0, !0, !0, !0, !0)?;
@@ -2007,30 +2159,25 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
 }
 
 fn dispatch_lapic_mmio<B: HypervisorBackend>(
+    vcpu: &mut Vcpu<'_, B>,
     vcpu_id: u32,
     offset: u64,
     is_write: bool,
     val: u32,
-    lapic: &Arc<Mutex<Lapic<B>>>,
     smp: &Arc<SmpCoordinator<B>>,
 ) -> anyhow::Result<u32> {
     if !is_write {
-        let guard = lapic.lock().map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
-        return Ok(guard.read_reg(offset));
+        return Ok(vcpu.vlapic_read(offset).unwrap_or(0));
     }
 
     if offset == lapic::APIC_ICR_LOW {
         let delivery_mode = (val >> 8) & 0x7;
-        let icr_high = {
-            let mut guard = lapic.lock().map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
-            let high = guard.read_reg(lapic::APIC_ICR_HIGH);
-            if matches!(delivery_mode, ICR_DELIVERY_INIT | ICR_DELIVERY_STARTUP) {
-                guard.write_reg(lapic::APIC_ICR_LOW, val & !(1 << 12));
-            } else {
-                guard.write_reg(lapic::APIC_ICR_LOW, val);
-            }
-            high
-        };
+        let icr_high = vcpu.vlapic_read(lapic::APIC_ICR_HIGH).unwrap_or(0);
+        if matches!(delivery_mode, ICR_DELIVERY_INIT | ICR_DELIVERY_STARTUP) {
+            let _ = vcpu.vlapic_write(lapic::APIC_ICR_LOW, val & !(1 << 12));
+        } else {
+            let _ = vcpu.vlapic_write(lapic::APIC_ICR_LOW, val);
+        }
         match delivery_mode {
             ICR_DELIVERY_INIT => smp.handle_init(vcpu_id, val, icr_high),
             ICR_DELIVERY_STARTUP => smp.handle_sipi(vcpu_id, val, icr_high),
@@ -2039,8 +2186,13 @@ fn dispatch_lapic_mmio<B: HypervisorBackend>(
         return Ok(0);
     }
 
-    let mut guard = lapic.lock().map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
-    guard.write_reg(offset, val);
+    if matches!(
+        offset,
+        lapic::APIC_LVT_TIMER | lapic::APIC_TMICT | lapic::APIC_TDCR
+    ) {
+        log::debug!("LAPIC write offset={offset:#x} val={val:#x}");
+    }
+    let _ = vcpu.vlapic_write(offset, val);
     Ok(0)
 }
 
@@ -2124,6 +2276,7 @@ fn handle_io_exit(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_mmio_exit<B: HypervisorBackend>(
+    vcpu: &mut Vcpu<'_, B>,
     vcpu_id: u32,
     gpa: u64,
     is_write: bool,
@@ -2132,8 +2285,6 @@ fn handle_mmio_exit<B: HypervisorBackend>(
     value: u64,
     device_mgr: &Arc<RwLock<vm_device::device_manager::IoManager>>,
     guest_mem: &GuestMemoryMmap,
-    injector: &crate::system::vmachine::vcpu::VcpuInjector<B>,
-    lapic: &Arc<Mutex<Lapic<B>>>,
     smp: &Arc<SmpCoordinator<B>>,
     telemetry: Option<&VmmTelemetry>,
 ) -> anyhow::Result<VmAction> {
@@ -2143,14 +2294,14 @@ fn handle_mmio_exit<B: HypervisorBackend>(
         log::debug!("MMIO Provided: len={inst_len}, bytes={inst_slice:?}");
         decode_mmio_instruction(inst_slice, 0, is_write, None)
     } else {
-        let state = injector
+        let state = vcpu
             .get_state(sys::NVMM_X64_STATE_GPRS | sys::NVMM_X64_STATE_CRS)
             .map_err(|e| anyhow!("MMIO Fatal: failed to get GPRS/CRS: {e}"))?;
         decode_mmio_fallback(guest_mem, &state, is_write)
     };
 
     let Some(mmio) = decoded else {
-        let rip = injector
+        let rip = vcpu
             .get_state(sys::NVMM_X64_STATE_GPRS)
             .map(|s| s.gprs[regs::GPR_RIP])
             .unwrap_or(0);
@@ -2171,10 +2322,10 @@ fn handle_mmio_exit<B: HypervisorBackend>(
         let off = gpa - lapic::APIC_BASE;
         if is_write {
             let val_to_write = mmio.write_val.unwrap_or(value) as u32;
-            dispatch_lapic_mmio(vcpu_id, off, true, val_to_write, lapic, smp)?;
+            dispatch_lapic_mmio(vcpu, vcpu_id, off, true, val_to_write, smp)?;
             return Ok(VmAction::AdvanceRip(mmio.len));
         }
-        let raw32 = dispatch_lapic_mmio(vcpu_id, off, false, 0, lapic, smp)?;
+        let raw32 = dispatch_lapic_mmio(vcpu, vcpu_id, off, false, 0, smp)?;
         let val = regs::extend_mmio_read(Some(mmio.instruction), u64::from(raw32), mmio.size)
             << mmio.shift;
         return Ok(VmAction::WriteRegAndContinue {
@@ -2251,8 +2402,6 @@ fn handle_mmio_exit<B: HypervisorBackend>(
 #[allow(clippy::too_many_arguments)]
 fn run_ap_vcpu<B: HypervisorBackend + 'static>(
     ap: &mut Vcpu<'_, B>,
-    backend: Arc<B>,
-    ioapic: Arc<Mutex<crate::devices::ioapic::Ioapic<B>>>,
     device_mgr: Arc<RwLock<vm_device::device_manager::IoManager>>,
     guest_mem: &GuestMemoryMmap,
     host_tsc_hz: u64,
@@ -2263,13 +2412,6 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
     telemetry: Option<Arc<VmmTelemetry>>,
 ) -> anyhow::Result<()> {
     let ap_id = ap.id();
-    let mach_ptr = ap.machine.raw_ptr();
-    let ap_lapic = Arc::new(Mutex::new(Lapic::new(
-        mach_ptr,
-        &raw mut ap.raw,
-        backend,
-        Some(ioapic),
-    )));
     // IA32_APIC_BASE: enabled (bit 11), BSP bit 8 = 0 for APs
     let ap_apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x800));
 
@@ -2286,10 +2428,6 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
             u64::from(vector) << 12
         );
 
-        let injector_msr = ap.injector();
-        let injector_mem = ap.injector();
-        let lapic_msr = ap_lapic.clone();
-        let lapic_mem = ap_lapic.clone();
         let apic_base_msr = ap_apic_base.clone();
         let smp_msr = smp.clone();
         let smp_mem = smp.clone();
@@ -2303,8 +2441,9 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
 
         let mut runner = VcpuRunner::new(ap)
             .with_stop_flag(shutdown_flag.clone())
-            .on_msr(move |msr, is_write, val, npc| {
+            .on_msr(move |vcpu, msr, is_write, val, npc| {
                 handle_msr_exit(
+                    vcpu,
                     ap_id,
                     msr,
                     is_write,
@@ -2313,8 +2452,6 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
                     host_tsc_hz,
                     host_tsc_mhz,
                     guest_mem,
-                    &injector_msr,
-                    &lapic_msr,
                     &apic_base_msr,
                     &smp_msr,
                 )
@@ -2332,8 +2469,9 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
                     ap_telemetry_io.as_deref(),
                 )
             })
-            .on_memory(move |gpa, is_write, inst_len, inst_bytes, value| {
+            .on_memory(move |vcpu, gpa, is_write, inst_len, inst_bytes, value| {
                 handle_mmio_exit(
+                    vcpu,
                     ap_id,
                     gpa,
                     is_write,
@@ -2342,8 +2480,6 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
                     value,
                     &dm_mem,
                     &gm_mem,
-                    &injector_mem,
-                    &lapic_mem,
                     &smp_mem,
                     ap_telemetry_mem.as_deref(),
                 )
@@ -2502,6 +2638,7 @@ fn decode_mmio_fallback<M: GuestMemory>(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_msr_exit<B: HypervisorBackend>(
+    vcpu: &mut Vcpu<'_, B>,
     vcpu_id: u32,
     msr: u32,
     is_write: bool,
@@ -2510,8 +2647,6 @@ fn handle_msr_exit<B: HypervisorBackend>(
     host_tsc_hz: u64,
     host_tsc_mhz: u32,
     guest_mem: &GuestMemoryMmap,
-    injector: &crate::system::vmachine::vcpu::VcpuInjector<B>,
-    lapic_msr_handle: &Arc<Mutex<Lapic<B>>>,
     apic_base_msr: &Arc<Mutex<u64>>,
     smp: &Arc<SmpCoordinator<B>>,
 ) -> anyhow::Result<VmAction> {
@@ -2521,52 +2656,19 @@ fn handle_msr_exit<B: HypervisorBackend>(
             if offset == lapic::APIC_ICR_LOW {
                 let low = (val & 0xFFFF_FFFF) as u32;
                 let high = (val >> 32) as u32;
-                {
-                    let mut lapic = lapic_msr_handle
-                        .lock()
-                        .map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
-                    lapic.write_reg(lapic::APIC_ICR_HIGH, high);
-                }
-                dispatch_lapic_mmio(
-                    vcpu_id,
-                    lapic::APIC_ICR_LOW,
-                    true,
-                    low,
-                    lapic_msr_handle,
-                    smp,
-                )?;
+                let _ = vcpu.vlapic_write(lapic::APIC_ICR_HIGH, high);
+                dispatch_lapic_mmio(vcpu, vcpu_id, lapic::APIC_ICR_LOW, true, low, smp)?;
             } else {
-                dispatch_lapic_mmio(vcpu_id, offset, true, val as u32, lapic_msr_handle, smp)?;
+                dispatch_lapic_mmio(vcpu, vcpu_id, offset, true, val as u32, smp)?;
             }
             return Ok(VmAction::SetRip(npc));
         }
         let val64 = if offset == lapic::APIC_ICR_LOW {
-            let low = dispatch_lapic_mmio(
-                vcpu_id,
-                lapic::APIC_ICR_LOW,
-                false,
-                0,
-                lapic_msr_handle,
-                smp,
-            )?;
-            let high = dispatch_lapic_mmio(
-                vcpu_id,
-                lapic::APIC_ICR_HIGH,
-                false,
-                0,
-                lapic_msr_handle,
-                smp,
-            )?;
+            let low = dispatch_lapic_mmio(vcpu, vcpu_id, lapic::APIC_ICR_LOW, false, 0, smp)?;
+            let high = dispatch_lapic_mmio(vcpu, vcpu_id, lapic::APIC_ICR_HIGH, false, 0, smp)?;
             (u64::from(high) << 32) | u64::from(low)
         } else {
-            u64::from(dispatch_lapic_mmio(
-                vcpu_id,
-                offset,
-                false,
-                0,
-                lapic_msr_handle,
-                smp,
-            )?)
+            u64::from(dispatch_lapic_mmio(vcpu, vcpu_id, offset, false, 0, smp)?)
         };
         return Ok(VmAction::WriteRdmsr {
             val: val64,
@@ -2594,7 +2696,7 @@ fn handle_msr_exit<B: HypervisorBackend>(
         0x4b564d01 => {
             if is_write {
                 debug!("VMM: MSR_KVM_SYSTEM_TIME_NEW write val={val:#x}");
-                let guest_tsc = injector
+                let guest_tsc = vcpu
                     .get_state(sys::NVMM_X64_STATE_MSRS)
                     .map_err(|e| anyhow!("Failed to read guest TSC for PVClock: {e}"))?
                     .msrs[sys::NVMM_X64_MSR_TSC];
@@ -2697,7 +2799,7 @@ fn handle_msr_exit<B: HypervisorBackend>(
             } else {
                 sys::NVMM_X64_SEG_GS
             };
-            let mut state = injector
+            let mut state = vcpu
                 .get_state(sys::NVMM_X64_STATE_SEGS)
                 .map_err(|e| anyhow!("Failed to get segs: {e}"))?;
             if is_write {
@@ -2706,7 +2808,7 @@ fn handle_msr_exit<B: HypervisorBackend>(
                     warn!("VMM: ignored non-canonical WRMSR {msr:#x} = {val:#x}");
                 } else {
                     state.segs[seg_idx].base = val;
-                    if let Err(e) = injector.set_state(&state, sys::NVMM_X64_STATE_SEGS) {
+                    if let Err(e) = vcpu.set_state(&state, sys::NVMM_X64_STATE_SEGS) {
                         warn!("VMM: rejected segment base WRMSR {msr:#x} = {val:#x}: {e}");
                     }
                 }
@@ -2729,7 +2831,7 @@ fn handle_msr_exit<B: HypervisorBackend>(
                 0xC0000102 => sys::NVMM_X64_MSR_KERNELGSBASE,
                 _ => unreachable!(),
             };
-            let mut state = injector
+            let mut state = vcpu
                 .get_state(sys::NVMM_X64_STATE_MSRS)
                 .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
             if is_write {
@@ -2739,7 +2841,7 @@ fn handle_msr_exit<B: HypervisorBackend>(
                     warn!("VMM: ignored non-canonical WRMSR {msr:#x} = {val:#x}");
                 } else {
                     state.msrs[msr_idx] = val;
-                    if let Err(e) = injector.set_state(&state, sys::NVMM_X64_STATE_MSRS) {
+                    if let Err(e) = vcpu.set_state(&state, sys::NVMM_X64_STATE_MSRS) {
                         warn!("VMM: rejected MSR WRMSR {msr:#x} = {val:#x}: {e}");
                     }
                 }
@@ -3182,5 +3284,385 @@ mod tests {
             .expect("should decode movaps");
         assert_eq!(sse.size, 16);
         assert!(!matches!(sse.size, 1 | 2 | 4 | 8));
+    }
+
+    #[test]
+    fn test_configure_vcpu_cpuid_allowlist_and_clamping() {
+        use crate::system::backend::{MockBackend, NvmmCpuidEntry, NvmmMachineHandle};
+
+        let backend = Arc::new(MockBackend::new());
+        {
+            let mut entries = backend.host_cpuids.lock().unwrap();
+            *entries = vec![
+                NvmmCpuidEntry {
+                    leaf: 0x0,
+                    sub_leaf: None,
+                    eax: 0x20, // Exceeds 0x16 -> must be clamped
+                    ebx: 0x756e_6547,
+                    ecx: 0x6c65_746e,
+                    edx: 0x4965_6e69,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x1,
+                    sub_leaf: None,
+                    eax: 0x0008_06EA,
+                    ebx: 0x0001_0800,
+                    ecx: 0xFFFF_FFFF,
+                    edx: 0xFFFF_FFFF,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x4,
+                    sub_leaf: None,
+                    eax: 0xFC00_0121,
+                    ebx: 0x01C0_003F,
+                    ecx: 0x3F,
+                    edx: 0,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x6,
+                    sub_leaf: None,
+                    eax: 0xFF,
+                    ebx: 0xFF,
+                    ecx: 0xFF,
+                    edx: 0xFF,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x7,
+                    sub_leaf: None,
+                    eax: 0,
+                    ebx: 0xFFFF_FFFF,
+                    ecx: 0xFFFF_FFFF,
+                    edx: 0xFFFF_FFFF,
+                },
+                // Unlisted basic leaves: PMU(0xA), XSAVE(0xD), SGX(0x12), V2 Topology(0x1F)
+                NvmmCpuidEntry {
+                    leaf: 0x0A,
+                    sub_leaf: None,
+                    eax: 0x0730_0404,
+                    ebx: 0x1234,
+                    ecx: 0x5678,
+                    edx: 0x9ABC,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x0D,
+                    sub_leaf: None,
+                    eax: 0xE7,
+                    ebx: 0xA88,
+                    ecx: 0xA88,
+                    edx: 0,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x12,
+                    sub_leaf: None,
+                    eax: 0x1,
+                    ebx: 0x2,
+                    ecx: 0x3,
+                    edx: 0x4,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x1F,
+                    sub_leaf: None,
+                    eax: 0x1,
+                    ebx: 0x2,
+                    ecx: 0x3,
+                    edx: 0x4,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x8000_0000,
+                    sub_leaf: None,
+                    eax: 0x8000_0021, // Exceeds 0x8000_0008 -> must be clamped
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x8000_0001,
+                    sub_leaf: None,
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 1 << 2,  // SVM -> must be masked
+                    edx: 1 << 27, // RDTSCP -> must be masked
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x8000_0008,
+                    sub_leaf: None,
+                    eax: 0x3027,
+                    ebx: 0,
+                    ecx: 0xFF,
+                    edx: 0,
+                },
+                // Unlisted extended leaves: SVM(0x8000_000A), SEV(0x8000_001F), Ext2(0x8000_0021)
+                NvmmCpuidEntry {
+                    leaf: 0x8000_000A,
+                    sub_leaf: None,
+                    eax: 1,
+                    ebx: 64,
+                    ecx: 0,
+                    edx: 0xFFFF,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x8000_001F,
+                    sub_leaf: None,
+                    eax: 0xF,
+                    ebx: 0x10,
+                    ecx: 0x20,
+                    edx: 0x30,
+                },
+                NvmmCpuidEntry {
+                    leaf: 0x8000_0021,
+                    sub_leaf: None,
+                    eax: 0x1234,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+            ];
+        }
+
+        let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, backend.clone());
+        let mut vcpu = machine.create_vcpu(1).expect("create vcpu");
+
+        super::configure_vcpu_cpuid(&mut vcpu, 1, 4, 2400).expect("configure_vcpu_cpuid");
+
+        let log = backend.cpuid_config_log.lock().unwrap();
+        let find_last = |leaf: u32| {
+            log.iter()
+                .rev()
+                .find(|(l, ..)| *l == leaf)
+                .copied()
+                .unwrap_or_else(|| panic!("missing leaf {leaf:#x}"))
+        };
+
+        // Clamped max basic & extended leaves
+        assert_eq!(find_last(0x0).1, 0x16);
+        assert_eq!(find_last(0x8000_0000).1, 0x8000_0008);
+
+        // Allowlisted leaves properly shaped
+        let leaf1 = find_last(0x1);
+        assert_eq!((leaf1.2 >> 16) & 0xFF, 4); // num_cpus
+        assert_eq!((leaf1.2 >> 24) & 0xFF, 1); // vcpu_id
+        assert_ne!(leaf1.3 & (1 << 31), 0); // Hypervisor Present
+        assert_eq!(leaf1.3 & (1 << 5), 0); // VMX masked
+        assert_eq!(leaf1.3 & (1 << 26), 0); // XSAVE masked
+
+        let leaf6 = find_last(0x6);
+        assert_eq!((leaf6.1, leaf6.2, leaf6.3, leaf6.4), (1 << 2, 0, 0, 0));
+
+        let leaf7 = find_last(0x7);
+        assert_eq!(leaf7.2 & 1, 0); // FSGSBASE masked
+        assert_eq!((leaf7.3, leaf7.4), (0, 0));
+
+        let leaf16 = find_last(0x16);
+        assert_eq!((leaf16.1, leaf16.2, leaf16.3, leaf16.4), (2400, 2400, 100, 0));
+
+        let ext1 = find_last(0x8000_0001);
+        assert_eq!(ext1.3 & (1 << 2), 0); // SVM masked
+        assert_eq!(ext1.4 & (1 << 27), 0); // RDTSCP masked
+
+        let ext8 = find_last(0x8000_0008);
+        assert_eq!(ext8.3 & 0xFF, 3); // num_cpus - 1
+
+        // All unlisted leaves must be zeroed
+        for unlisted in [
+            0x0A,
+            0x0D,
+            0x12,
+            0x15,
+            0x1F,
+            0x8000_000A,
+            0x8000_001F,
+            0x8000_0021,
+        ] {
+            let (_, eax, ebx, ecx, edx) = find_last(unlisted);
+            assert_eq!(
+                (eax, ebx, ecx, edx),
+                (0, 0, 0, 0),
+                "unlisted leaf {unlisted:#x} was not zeroed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shutdown_guard_joins_helpers_and_releases_pic_arcs() {
+        use crate::system::backend::{MockBackend, NvmmMachineHandle};
+
+        let backend = Arc::new(MockBackend::new());
+        let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, backend.clone());
+        let mach_ptr = machine.raw_ptr();
+        let pic = Arc::new(Mutex::new(unsafe { Pic::new(mach_ptr, backend.clone()) }));
+        let cmos = Arc::new(Mutex::new(Cmos::new(
+            64 * 1024 * 1024,
+            0,
+            Some(pic.clone()),
+            None,
+        )));
+
+        // Enable UIE (bit 4) so CMOS ticks would fire PIC IRQs if the thread wasn't stopped.
+        {
+            let mut c = cmos.lock().unwrap();
+            c.pio_write(PioAddress(0x70), 0, &[0x0B]);
+            c.pio_write(PioAddress(0x70), 1, &[0x12]);
+        }
+
+        // Register CMOS in device_mgr (holding a strong ref to `pic` via `cmos`).
+        machine
+            .device_mgr
+            .write()
+            .unwrap()
+            .register_pio(PioRange::new(PioAddress(0x70), 2).unwrap(), cmos.clone())
+            .unwrap();
+
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_cv = Arc::new((Mutex::new(false), Condvar::new()));
+        let smp = Arc::new(SmpCoordinator::<MockBackend>::new(1));
+
+        let cmos_exited = Arc::new(AtomicBool::new(false));
+        let input_exited = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = std::sync::mpsc::channel::<Vec<u8>>(); // `_tx` stays alive!
+
+        let start = std::time::Instant::now();
+        {
+            let mut guard = super::ShutdownGuard {
+                flag: shutdown_flag.clone(),
+                shutdown_cv: shutdown_cv.clone(),
+                smp,
+                device_mgr: machine.device_mgr.clone(),
+                signal_handle: None,
+                stdio_wake_write_fd: None,
+                helper_threads: Vec::new(),
+            };
+
+            let cmos_t = cmos.clone();
+            let stop_t = shutdown_flag.clone();
+            let cv_t = shutdown_cv.clone();
+            let exited_t = cmos_exited.clone();
+            guard.helper_threads.push(
+                thread::Builder::new()
+                    .name("test-cmos-rtc".to_string())
+                    .spawn(move || {
+                        let (lock, cvar) = &*cv_t;
+                        let mut stopped = lock.lock().unwrap();
+                        while !*stopped && !stop_t.load(Ordering::Acquire) {
+                            let (g, wait_res) = cvar
+                                .wait_timeout(stopped, Duration::from_millis(1000))
+                                .unwrap();
+                            stopped = g;
+                            if *stopped || stop_t.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if wait_res.timed_out() {
+                                cmos_t.lock().unwrap().tick_seconds();
+                            }
+                        }
+                        exited_t.store(true, Ordering::SeqCst);
+                    })
+                    .unwrap(),
+            );
+
+            let pic_in = pic.clone();
+            let stop_in = shutdown_flag.clone();
+            let exited_in = input_exited.clone();
+            guard.helper_threads.push(
+                thread::Builder::new()
+                    .name("test-input-loop".to_string())
+                    .spawn(move || {
+                        let _hold_pic = pic_in;
+                        while !stop_in.load(Ordering::Acquire) {
+                            match rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        exited_in.store(true, Ordering::SeqCst);
+                    })
+                    .unwrap(),
+            );
+
+            // Drop local `cmos` so only `device_mgr` and helper thread retain it.
+            drop(cmos);
+            assert!(Arc::strong_count(&pic) > 1);
+            // `guard` drops here!
+        }
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "ShutdownGuard took too long ({elapsed:?}); helper thread likely blocked"
+        );
+        assert!(cmos_exited.load(Ordering::SeqCst));
+        assert!(input_exited.load(Ordering::SeqCst));
+        assert_eq!(
+            Arc::strong_count(&pic),
+            1,
+            "All helper threads and device_mgr must release Pic before ShutdownGuard returns"
+        );
+    }
+
+    #[test]
+    fn test_linux_guest_run_joins_helpers_and_clears_device_mgr() {
+        use crate::system::backend::{MockBackend, NvmmMachineHandle};
+
+        let backend = Arc::new(MockBackend::new());
+        // 1. Enable CMOS UIE via PIO 0x70/0x71
+        backend.queue_run_behavior(|exit| {
+            exit.reason = sys::NVMM_EXIT_IO;
+            exit.u.io.port = 0x70;
+            exit.u.io.in_ = false;
+            exit.u.io.operand_size = 1;
+            exit.u.io.npc = 0x1002;
+            0
+        });
+        // 2. Immediately trigger VM shutdown
+        backend.queue_run_behavior(|exit| {
+            exit.reason = sys::NVMM_EXIT_SHUTDOWN;
+            0
+        });
+
+        let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, backend.clone());
+        let mut vcpu = machine.create_vcpu(0).expect("create vcpu");
+        let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<sys::NvmmX64Exit>() });
+        let mut event_struct = Box::new(unsafe { std::mem::zeroed::<sys::NvmmX64Event>() });
+        let mut state_struct = Box::new(unsafe { std::mem::zeroed::<sys::NvmmX64State>() });
+        vcpu.raw.0.exit = &mut *exit_struct;
+        vcpu.raw.0.event = &mut *event_struct;
+        vcpu.raw.0.state = &mut *state_struct;
+
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 * 1024 * 1024)])
+            .expect("guest mem");
+        let guest = Linux64Guest::new(PathBuf::from("/nonexistent"), String::new(), 2, None, None);
+
+        // Keep `_tx` alive across `run()` to verify `vmm-input-loop` does NOT hang on `rx.recv()`.
+        let (_tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut vcpus = [vcpu];
+
+        let start = std::time::Instant::now();
+        guest
+            .run(
+                &mut vcpus,
+                &guest_mem,
+                None,
+                Some(Box::new(io::sink())),
+                Some(rx),
+                None,
+                false,
+            )
+            .expect("Linux64Guest::run failed");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Linux64Guest::run teardown took {elapsed:?} (expected < 500ms)"
+        );
+        // Verify `device_mgr` was cleared by `ShutdownGuard::drop` before `run()` returned:
+        // reading COM1 (0x3F8) from the cleared IoManager must fail with no device registered.
+        let mut buf = [0u8; 1];
+        assert!(
+            machine
+                .device_mgr
+                .read()
+                .unwrap()
+                .pio_read(PioAddress(0x3F8), &mut buf)
+                .is_err()
+        );
     }
 }

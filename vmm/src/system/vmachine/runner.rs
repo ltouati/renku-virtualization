@@ -1,7 +1,7 @@
 use crate::system::backend::HypervisorBackend;
 use crate::system::nvmm::sys::NVMM_X64_STATE_ALL;
 use crate::system::vmachine::regs;
-use crate::system::vmachine::vcpu::{Vcpu, VcpuInjector};
+use crate::system::vmachine::vcpu::Vcpu;
 use crate::types::{VmAction, VmExit};
 use anyhow::{Result, anyhow};
 use iced_x86::{Decoder, DecoderOptions};
@@ -10,14 +10,16 @@ use std::sync::{Arc, RwLock};
 use vm_device::device_manager::{MmioManager, PioManager};
 
 pub type IoHandler<'b> = dyn FnMut(u16, bool, &[u8], u8, u64) -> Result<VmAction> + 'b;
-pub type MemoryHandler<'b> = dyn FnMut(u64, bool, u8, [u8; 15], u64) -> Result<VmAction> + 'b;
+pub type MemoryHandler<'a, 'b, B> =
+    dyn FnMut(&mut Vcpu<'a, B>, u64, bool, u8, [u8; 15], u64) -> Result<VmAction> + 'b;
 pub type ShutdownHandler<'b> = dyn FnMut() -> Result<VmAction> + 'b;
-pub type MsrHandler<'b> = dyn FnMut(u32, bool, u64, u64) -> Result<VmAction> + 'b;
+pub type MsrHandler<'a, 'b, B> =
+    dyn FnMut(&mut Vcpu<'a, B>, u32, bool, u64, u64) -> Result<VmAction> + 'b;
 pub type UnknownHandler<'b> = dyn FnMut(u64) -> Result<VmAction> + 'b;
 pub type MonitorHandler<'b> = dyn FnMut(u64) -> Result<VmAction> + 'b;
 pub type MwaitHandler<'b> = dyn FnMut(u64) -> Result<VmAction> + 'b;
 pub type InterruptWindowHandler<'b> = dyn FnMut() -> Result<VmAction> + 'b;
-pub type PreRunHandler<'b, B> = dyn FnMut(VcpuInjector<B>) -> Result<()> + 'b;
+pub type PreRunHandler<'a, 'b, B> = dyn FnMut(&mut Vcpu<'a, B>) -> Result<()> + 'b;
 pub type StatsHandler<'b> = dyn FnMut(VmStatsEvent) + 'b;
 
 #[derive(Debug, Clone, Copy)]
@@ -29,14 +31,14 @@ pub enum VmStatsEvent {
 pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
     pub vcpu: &'b mut Vcpu<'a, B>,
     io_handler: Box<IoHandler<'b>>,
-    memory_handler: Box<MemoryHandler<'b>>,
+    memory_handler: Box<MemoryHandler<'a, 'b, B>>,
     shutdown_handler: Box<ShutdownHandler<'b>>,
-    msr_handler: Box<MsrHandler<'b>>,
+    msr_handler: Box<MsrHandler<'a, 'b, B>>,
     unknown_handler: Box<UnknownHandler<'b>>,
     monitor_handler: Box<MonitorHandler<'b>>,
     mwait_handler: Box<MwaitHandler<'b>>,
     interrupt_window_handler: Box<InterruptWindowHandler<'b>>,
-    pre_run_handler: Box<PreRunHandler<'b, B>>,
+    pre_run_handler: Box<PreRunHandler<'a, 'b, B>>,
     stats_handler: Option<Box<StatsHandler<'b>>>,
     stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     last_unknown_rip: u64,
@@ -119,8 +121,8 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         })
     }
 
-    fn create_msr_handler() -> Box<MsrHandler<'b>> {
-        Box::new(|msr, is_write, _, npc| {
+    fn create_msr_handler() -> Box<MsrHandler<'a, 'b, B>> {
+        Box::new(|_vcpu, msr, is_write, _, npc| {
             info!("Unhandled MSR Exit: msr={msr:#x}, is_write={is_write}");
             Ok(VmAction::SetRip(npc))
         })
@@ -128,8 +130,8 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
 
     fn create_memory_handler(
         device_mgr: Arc<RwLock<vm_device::device_manager::IoManager>>,
-    ) -> Box<MemoryHandler<'b>> {
-        Box::new(move |gpa, is_write, inst_len, inst_bytes, value| {
+    ) -> Box<MemoryHandler<'a, 'b, B>> {
+        Box::new(move |_vcpu, gpa, is_write, inst_len, inst_bytes, value| {
             let device_mgr = device_mgr.clone();
 
             let inst_len_clamped = std::cmp::min(inst_len as usize, inst_bytes.len());
@@ -211,7 +213,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     #[must_use]
     pub fn on_memory<F>(mut self, handler: F) -> Self
     where
-        F: FnMut(u64, bool, u8, [u8; 15], u64) -> Result<VmAction> + 'b,
+        F: FnMut(&mut Vcpu<'a, B>, u64, bool, u8, [u8; 15], u64) -> Result<VmAction> + 'b,
     {
         self.memory_handler = Box::new(handler);
         self
@@ -229,7 +231,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     #[must_use]
     pub fn on_msr<F>(mut self, handler: F) -> Self
     where
-        F: FnMut(u32, bool, u64, u64) -> Result<VmAction> + 'b,
+        F: FnMut(&mut Vcpu<'a, B>, u32, bool, u64, u64) -> Result<VmAction> + 'b,
     {
         self.msr_handler = Box::new(handler);
         self
@@ -247,7 +249,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     #[must_use]
     pub fn on_pre_run<F>(mut self, handler: F) -> Self
     where
-        F: FnMut(VcpuInjector<B>) -> Result<()> + 'b,
+        F: FnMut(&mut Vcpu<'a, B>) -> Result<()> + 'b,
     {
         self.pre_run_handler = Box::new(handler);
         self
@@ -356,7 +358,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         }
 
         // Execute Pre-Run Hook (e.g., Interrupt Injection)
-        (self.pre_run_handler)(self.vcpu.injector())?;
+        (self.pre_run_handler)(self.vcpu)?;
 
         let last_interrupt_count = self
             .vcpu
@@ -403,7 +405,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 inst_len,
                 inst_bytes,
                 value,
-            } => (self.memory_handler)(gpa, is_write, inst_len, inst_bytes, value)?,
+            } => (self.memory_handler)(self.vcpu, gpa, is_write, inst_len, inst_bytes, value)?,
             VmExit::Shutdown => {
                 let rip = self.vcpu.get_rip().unwrap_or(0);
                 error!("VM Shutdown detected at RIP={rip:#x}");
@@ -431,8 +433,8 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 }
                 (self.shutdown_handler)()?
             }
-            VmExit::RdMsr { msr, npc } => (self.msr_handler)(msr, false, 0, npc)?,
-            VmExit::WrMsr { msr, val, npc } => (self.msr_handler)(msr, true, val, npc)?,
+            VmExit::RdMsr { msr, npc } => (self.msr_handler)(self.vcpu, msr, false, 0, npc)?,
+            VmExit::WrMsr { msr, val, npc } => (self.msr_handler)(self.vcpu, msr, true, val, npc)?,
             VmExit::Monitor { npc } => (self.monitor_handler)(npc)?,
             VmExit::Mwait { npc } => (self.mwait_handler)(npc)?,
             VmExit::InterruptWindow => (self.interrupt_window_handler)()?,
@@ -516,9 +518,8 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 Ok(None)
             }
             VmAction::InjectInterrupt(vectors) => {
-                let mut injector = self.vcpu.injector();
                 for vector in vectors {
-                    if let Err(e) = injector.inject_interrupt(vector) {
+                    if let Err(e) = self.vcpu.inject_interrupt(vector) {
                         error!("InjectInterrupt: Failed to inject vector {vector}: {e}");
                     } else {
                         log::debug!("VMM: InjectInterrupt - injected vector {vector}");
@@ -606,7 +607,7 @@ mod tests {
 
         // Setup Machine & VCPU
         let test_machine = Machine::new(
-            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
             backend.clone(),
         );
 
@@ -673,7 +674,7 @@ mod tests {
         });
 
         let test_machine = Machine::new(
-            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
             backend.clone(),
         );
 
@@ -700,7 +701,7 @@ mod tests {
         let mmio_called_clone = mmio_called.clone();
 
         let mut runner = VcpuRunner::new(&mut vcpu)
-            .on_memory(move |gpa, is_write, _, _, _| {
+            .on_memory(move |_vcpu, gpa, is_write, _, _, _| {
                 let mmio_called = mmio_called_clone.clone();
                 assert_eq!(gpa, 0x1000);
                 assert!(is_write);
@@ -725,7 +726,7 @@ mod tests {
         });
 
         let test_machine = Machine::new(
-            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
             backend.clone(),
         );
 
@@ -763,18 +764,24 @@ mod tests {
 
     #[test]
     fn test_runner_mmio_unsupported_width_returns_err() {
+        let backend = Arc::new(MockBackend::new());
+        let test_machine = Machine::new(
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
+            backend,
+        );
+        let mut vcpu = test_machine.create_vcpu(0).expect("create vcpu");
         let device_mgr = Arc::new(RwLock::new(vm_device::device_manager::IoManager::new()));
         let mut handler = VcpuRunner::<MockBackend>::create_memory_handler(device_mgr);
 
         // `movaps xmm0, [rbx]` -> 0F 28 03 (16-byte access; must return Err, not panic)
         let mut inst_bytes = [0u8; 15];
         inst_bytes[..3].copy_from_slice(&[0x0F, 0x28, 0x03]);
-        let res = handler(0xFEE0_0000, false, 3, inst_bytes, 0);
+        let res = handler(&mut vcpu, 0xFEE0_0000, false, 3, inst_bytes, 0);
         assert!(res.is_err());
 
         // `nop` -> 90 (0-byte memory size; must return Err, not panic)
         inst_bytes[0] = 0x90;
-        let res0 = handler(0xFEE0_0000, false, 1, inst_bytes, 0);
+        let res0 = handler(&mut vcpu, 0xFEE0_0000, false, 1, inst_bytes, 0);
         assert!(res0.is_err());
     }
 
@@ -788,7 +795,7 @@ mod tests {
         });
 
         let test_machine = Machine::new(
-            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
             backend.clone(),
         );
         let mut vcpu = Vcpu {
@@ -813,5 +820,63 @@ mod tests {
         let mut runner = VcpuRunner::new(&mut vcpu);
         let exit = runner.run().expect("runner should exit cleanly");
         assert!(matches!(exit, VmExit::Shutdown));
+    }
+
+    #[test]
+    fn test_runner_lapic_mmio_and_msr_no_vcpu_aliasing() {
+        let backend = Arc::new(MockBackend::new());
+        backend.queue_run_behavior(|exit| {
+            exit.reason = NVMM_EXIT_MEMORY;
+            exit.u.mem = NvmmX64ExitMemory {
+                prot: 2,
+                gpa: 0xFEE0_00B0, // LAPIC EOI
+                inst_len: 2,
+                inst_bytes: [0x89, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            };
+            0
+        });
+        backend.queue_run_behavior(|exit| {
+            exit.reason = crate::system::nvmm::sys::NVMM_EXIT_WRMSR;
+            exit.u.wrmsr.msr = 0x80B; // x2APIC EOI
+            exit.u.wrmsr.val = 0;
+            exit.u.wrmsr.npc = 0x2000;
+            0
+        });
+        backend.queue_run_behavior(|exit| {
+            exit.reason = NVMM_EXIT_SHUTDOWN;
+            0
+        });
+
+        let test_machine = Machine::new(
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        );
+        let mut vcpu = test_machine.create_vcpu(0).expect("create vcpu");
+        let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
+        let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });
+        let mut state_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64State>() });
+        vcpu.raw.0.exit = &mut *exit_struct;
+        vcpu.raw.0.event = &mut *event_struct;
+        vcpu.raw.0.state = &mut *state_struct;
+
+        let mut runner = VcpuRunner::new(&mut vcpu)
+            .on_memory(|vcpu, gpa, is_write, _, _, value| {
+                assert!(is_write);
+                let _ = vcpu.get_state(regs::STATE_GPRS)?;
+                vcpu.vlapic_write(gpa - 0xFEE0_0000, value as u32)?;
+                Ok(VmAction::Continue)
+            })
+            .on_msr(|vcpu, msr, is_write, val, npc| {
+                assert!(is_write);
+                assert_eq!(msr, 0x80B);
+                let state = vcpu.get_state(regs::STATE_GPRS)?;
+                vcpu.set_state(&state, regs::STATE_GPRS)?;
+                vcpu.vlapic_write(0xB0, val as u32)?;
+                Ok(VmAction::SetRip(npc))
+            });
+
+        let exit = runner.run().expect("runner should exit cleanly");
+        assert!(matches!(exit, VmExit::Shutdown));
+        assert_eq!(backend.vlapic_writes.lock().unwrap().len(), 2);
     }
 }

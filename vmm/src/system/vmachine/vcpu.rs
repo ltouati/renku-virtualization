@@ -40,7 +40,7 @@ impl<B: HypervisorBackend> Drop for Vcpu<'_, B> {
             let _ = self
                 .machine
                 .backend
-                .vcpu_destroy(&mut *self.machine.raw_ptr(), &mut self.raw);
+                .vcpu_destroy(&self.machine.raw, &mut self.raw);
         }
     }
 }
@@ -58,7 +58,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
         unsafe {
             self.machine
                 .backend
-                .get_vcpu_state(&mut *self.machine.raw_ptr(), &mut self.raw, flags)
+                .get_vcpu_state(&self.machine.raw, &mut self.raw, flags)
         }
     }
 
@@ -84,7 +84,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
     ) -> Result<()> {
         unsafe {
             self.machine.backend.configure_cpuid(
-                &mut *self.machine.raw_ptr(),
+                &self.machine.raw,
                 &mut self.raw,
                 leaf,
                 set_eax,
@@ -170,7 +170,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
         unsafe {
             self.machine
                 .backend
-                .set_vcpu_state(&mut *self.machine.raw_ptr(), &mut self.raw, state, flags)
+                .set_vcpu_state(&self.machine.raw, &mut self.raw, state, flags)
         }
     }
 
@@ -179,32 +179,82 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
         unsafe {
             self.machine
                 .backend
-                .request_interrupt_window(&mut *self.machine.raw_ptr(), &mut self.raw)
+                .request_interrupt_window(&self.machine.raw, &mut self.raw)
         }
     }
 
-    /// Inject an interrupt into the VCPU.
-    pub fn inject_interrupt(&mut self, vector: u8) -> Result<()> {
-        let mut injector = self.injector();
-        injector.inject_interrupt(vector)
+    /// Read a kernel-backed vLAPIC register directly through `&mut self` (no raw pointer aliasing).
+    pub fn vlapic_read(&mut self, reg: u64) -> Result<u32> {
+        unsafe {
+            self.machine
+                .backend
+                .vlapic_read(&self.machine.raw, &mut self.raw, reg)
+                .map(|v| v as u32)
+        }
     }
 
-    /// Create an injector that can be sent to other threads.
-    pub fn injector(&self) -> VcpuInjector<B> {
-        // Unsafe: Getting pointers to handles.
-        // B::MachineHandle is owned by Machine. Machine is assumed pinned/stable during run.
-        let mach_ptr = self.machine.raw_ptr();
-        let vcpu_ptr = (&raw const self.raw).cast_mut();
+    /// Write a kernel-backed vLAPIC register directly through `&mut self` (no raw pointer aliasing).
+    pub fn vlapic_write(&mut self, reg: u64, val: u32) -> Result<()> {
+        unsafe {
+            self.machine
+                .backend
+                .vlapic_write(&self.machine.raw, &mut self.raw, reg, u64::from(val))
+        }
+    }
 
-        VcpuInjector {
-            machine: mach_ptr,
-            vcpu: vcpu_ptr,
-            backend: self.machine.backend.clone(),
+    /// Dump VCPU state to kernel log directly through `&mut self`.
+    pub fn dump(&mut self) {
+        unsafe {
+            self.machine
+                .backend
+                .vcpu_dump(&self.machine.raw, &mut self.raw);
+        }
+    }
+
+    /// Inject an interrupt into the VCPU directly through `&mut self`.
+    pub fn inject_interrupt(&mut self, vector: u8) -> Result<()> {
+        self.interrupt_request_count.fetch_add(1, Ordering::Release);
+        if let Ok(mut halted) = self.halted.lock() {
+            *halted = false;
+            self.condvar.notify_all();
+        }
+        unsafe {
+            if self
+                .machine
+                .backend
+                .vcpu_inject(&self.machine.raw, &mut self.raw, vector)
+                != 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Consume any pending debug dump request (called on the vCPU thread).
+    #[must_use]
+    pub fn take_debug_dump_request(&self) -> bool {
+        self.dump_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Create a safe cross-thread wakeup handle holding only `Arc` synchronization primitives.
+    #[must_use]
+    pub fn waker(&self) -> VcpuWaker {
+        VcpuWaker {
             tid: self.tid.clone(),
             halted: self.halted.clone(),
             condvar: self.condvar.clone(),
             interrupt_request_count: self.interrupt_request_count.clone(),
             dump_requested: self.dump_requested.clone(),
+        }
+    }
+
+    /// Create a safe, pointer-free cross-thread wakeup handle compatible with legacy `VcpuInjector<B>` callers.
+    #[must_use]
+    pub fn injector(&self) -> VcpuInjector<B> {
+        VcpuInjector {
+            waker: self.waker(),
+            _marker: std::marker::PhantomData,
         }
     }
 
@@ -225,7 +275,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             let exit_result = self
                 .machine
                 .backend
-                .vcpu_run(&mut *self.machine.raw_ptr(), &mut self.raw);
+                .vcpu_run(&self.machine.raw, &mut self.raw);
 
             match exit_result {
                 Ok(exit) => {
@@ -259,169 +309,10 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
 
         self.set_state(&state, flags)
     }
-}
 
-/// A thread-safe injector for VCPU interrupts.
-pub struct VcpuInjector<B: HypervisorBackend> {
-    machine: *mut B::MachineHandle,
-    vcpu: *mut B::VcpuHandle,
-    backend: Arc<B>,
-    tid: Arc<Mutex<usize>>,
-    halted: Arc<Mutex<bool>>,
-    condvar: Arc<Condvar>,
-    interrupt_request_count: Arc<AtomicUsize>,
-    dump_requested: Arc<AtomicBool>,
-}
-
-impl<B: HypervisorBackend> Clone for VcpuInjector<B> {
-    fn clone(&self) -> Self {
-        Self {
-            machine: self.machine,
-            vcpu: self.vcpu,
-            backend: self.backend.clone(),
-            tid: self.tid.clone(),
-            halted: self.halted.clone(),
-            condvar: self.condvar.clone(),
-            interrupt_request_count: self.interrupt_request_count.clone(),
-            dump_requested: self.dump_requested.clone(),
-        }
-    }
-}
-
-unsafe impl<B: HypervisorBackend> Send for VcpuInjector<B> {}
-unsafe impl<B: HypervisorBackend> Sync for VcpuInjector<B> {}
-
-impl<B: HypervisorBackend> VcpuInjector<B> {
-    pub fn inject_interrupt(&mut self, vector: u8) -> Result<()> {
-        // Increment interrupt request count with Release ordering so device state writes
-        // are visible to the VCPU thread observing the count with Acquire ordering.
-        self.interrupt_request_count.fetch_add(1, Ordering::Release);
-
-        // Wake up if halted
-        if let Ok(mut halted) = self.halted.lock() {
-            *halted = false;
-            self.condvar.notify_all();
-        }
-
-        unsafe {
-            if self
-                .backend
-                .vcpu_inject(&mut *self.machine, &mut *self.vcpu, vector)
-                != 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-        Ok(())
-    }
-
-    /// Kick the VCPU out of Halt state and execution.
-    pub fn kick(&self) -> Result<()> {
-        // Increment interrupt request count with Release ordering to pair with Acquire in runner.
-        self.interrupt_request_count.fetch_add(1, Ordering::Release);
-
-        // Wake up immediately if halted in userspace `condvar.wait_timeout()`.
-        let was_halted = if let Ok(mut halted) = self.halted.lock() {
-            let was = *halted;
-            *halted = false;
-            if was {
-                self.condvar.notify_all();
-            }
-            was
-        } else {
-            false
-        };
-
-        // Only send SIGUSR1 when the vCPU was NOT parked on the halt condvar (i.e. it may be
-        // executing inside `nvmm_vcpu_run()`). Skipping SIGUSR1 on condvar wakeups avoids a
-        // redundant kernel signal and spurious `EINTR` (`VmExit::Interrupted`) immediately upon
-        // re-entering `nvmm_vcpu_run()`.
-        if !was_halted
-            && let Ok(tid_guard) = self.tid.lock()
-        {
-            let tid = *tid_guard;
-            if tid != 0 {
-                let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap_or(0) };
-                if current_tid != tid {
-                    unsafe {
-                        libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Request a debug state dump to run safely on the vCPU thread at the next VM-exit
-    /// (avoids concurrent comm-page reads while `nvmm_vcpu_run()` is active).
-    pub fn request_debug_dump(&self) {
-        self.dump_requested.store(true, Ordering::Release);
-        let _ = self.kick();
-    }
-
-    /// Consume any pending debug dump request (called on the vCPU thread).
-    #[must_use]
-    pub fn take_debug_dump_request(&self) -> bool {
-        self.dump_requested.swap(false, Ordering::AcqRel)
-    }
-
-    /// Stop the VCPU (signal only).
-    pub fn stop(&self) -> Result<()> {
-        debug!("VMM: Stopping VCPU");
-        if let Ok(tid_guard) = self.tid.lock() {
-            let tid = *tid_guard;
-            if tid != 0 {
-                let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap_or(0) };
-                if current_tid != tid {
-                    unsafe {
-                        libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Check if Interrupts are enabled (RFLAGS.IF = 1).
-    pub fn interrupts_enabled(&self) -> Result<bool> {
-        let state = self.get_state(NVMM_X64_STATE_GPRS)?;
-        Ok((state.gprs[regs::GPR_RFLAGS] & (1 << 9)) != 0)
-    }
-
-    /// Dump the VCPU state (to log/syslog).
-    pub fn dump(&self) -> Result<()> {
-        unsafe {
-            self.backend.vcpu_dump(&mut *self.machine, &mut *self.vcpu);
-        }
-        Ok(())
-    }
-
-    /// Retrieve CPU State (Thread-safe).
-    pub fn get_state(&self, flags: u64) -> Result<NvmmX64State> {
-        unsafe {
-            self.backend
-                .get_vcpu_state(&mut *self.machine, &mut *self.vcpu, flags)
-        }
-    }
-
-    pub fn set_state(&self, state: &NvmmX64State, flags: u64) -> Result<()> {
-        unsafe {
-            self.backend
-                .set_vcpu_state(&mut *self.machine, &mut *self.vcpu, state, flags)
-        }
-    }
-
-    pub fn request_interrupt_window(&self) -> Result<()> {
-        unsafe {
-            self.backend
-                .request_interrupt_window(&mut *self.machine, &mut *self.vcpu)
-        }
-    }
-
-    /// Dump debug state with stack trace
+    /// Dump debug state with stack trace directly on the vCPU thread.
     pub fn dump_debug_state<M: GuestMemory>(
-        &self,
+        &mut self,
         mem: &M,
         kernel_path: Option<&std::path::Path>,
     ) -> Result<()> {
@@ -542,8 +433,136 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
             }
         }
 
-        let _ = self.dump(); // Also dump to kernel log
+        self.dump(); // Also dump to kernel log
         Ok(())
+    }
+}
+
+/// Safe cross-thread wakeup and control handle for a VCPU.
+///
+/// Holds only `Arc`-backed synchronization primitives (zero raw hypervisor pointers), so
+/// invoking `kick()`, `stop()`, or `request_debug_dump()` after the `Vcpu` has been dropped
+/// is a safe no-op.
+#[derive(Clone)]
+pub struct VcpuWaker {
+    tid: Arc<Mutex<usize>>,
+    halted: Arc<Mutex<bool>>,
+    condvar: Arc<Condvar>,
+    interrupt_request_count: Arc<AtomicUsize>,
+    dump_requested: Arc<AtomicBool>,
+}
+
+impl VcpuWaker {
+    /// Kick the VCPU out of Halt state and execution.
+    pub fn kick(&self) -> Result<()> {
+        // Increment interrupt request count with Release ordering to pair with Acquire in runner.
+        self.interrupt_request_count.fetch_add(1, Ordering::Release);
+
+        // Wake up immediately if halted in userspace `condvar.wait_timeout()`.
+        let was_halted = if let Ok(mut halted) = self.halted.lock() {
+            let was = *halted;
+            *halted = false;
+            if was {
+                self.condvar.notify_all();
+            }
+            was
+        } else {
+            false
+        };
+
+        // Only send SIGUSR1 when the vCPU was NOT parked on the halt condvar (i.e. it may be
+        // executing inside `nvmm_vcpu_run()`). Skipping SIGUSR1 on condvar wakeups avoids a
+        // redundant kernel signal and spurious `EINTR` (`VmExit::Interrupted`) immediately upon
+        // re-entering `nvmm_vcpu_run()`.
+        if !was_halted
+            && let Ok(tid_guard) = self.tid.lock()
+        {
+            let tid = *tid_guard;
+            if tid != 0 {
+                let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap_or(0) };
+                if current_tid != tid {
+                    unsafe {
+                        libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Request a debug state dump to run safely on the vCPU thread at the next VM-exit
+    /// (avoids concurrent comm-page reads while `nvmm_vcpu_run()` is active).
+    pub fn request_debug_dump(&self) {
+        self.dump_requested.store(true, Ordering::Release);
+        let _ = self.kick();
+    }
+
+    /// Consume any pending debug dump request (called on the vCPU thread).
+    #[must_use]
+    pub fn take_debug_dump_request(&self) -> bool {
+        self.dump_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Stop the VCPU (signal only).
+    pub fn stop(&self) -> Result<()> {
+        debug!("VMM: Stopping VCPU");
+        if let Ok(tid_guard) = self.tid.lock() {
+            let tid = *tid_guard;
+            if tid != 0 {
+                let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap_or(0) };
+                if current_tid != tid {
+                    unsafe {
+                        libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Safe, pointer-free cross-thread wakeup handle compatible with generic `VcpuInjector<B>` callers.
+pub struct VcpuInjector<B: HypervisorBackend> {
+    waker: VcpuWaker,
+    _marker: std::marker::PhantomData<fn() -> B>,
+}
+
+impl<B: HypervisorBackend> Clone for VcpuInjector<B> {
+    fn clone(&self) -> Self {
+        Self {
+            waker: self.waker.clone(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<B: HypervisorBackend> VcpuInjector<B> {
+    /// Access the underlying backend-independent [`VcpuWaker`].
+    #[must_use]
+    pub fn waker(&self) -> &VcpuWaker {
+        &self.waker
+    }
+
+    /// Kick the VCPU out of Halt state and execution.
+    pub fn kick(&self) -> Result<()> {
+        self.waker.kick()
+    }
+
+    /// Request a debug state dump to run safely on the vCPU thread at the next VM-exit.
+    pub fn request_debug_dump(&self) {
+        self.waker.request_debug_dump();
+    }
+
+    /// Consume any pending debug dump request (called on the vCPU thread).
+    #[must_use]
+    pub fn take_debug_dump_request(&self) -> bool {
+        self.waker.take_debug_dump_request()
+    }
+
+    /// Stop the VCPU (signal only).
+    pub fn stop(&self) -> Result<()> {
+        self.waker.stop()
     }
 }
 
@@ -585,7 +604,7 @@ mod tests {
         // Machine<MockBackend>
 
         let test_machine = Machine::new(
-            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
             backend.clone(),
         );
 
@@ -609,5 +628,73 @@ mod tests {
             }
             _ => panic!("Expected Io exit, got {:?}", vm_exit),
         }
+    }
+
+    #[test]
+    fn test_vcpu_waker_safe_after_vcpu_drop() {
+        let backend = Arc::new(MockBackend::new());
+        let machine = Machine::new(
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
+            backend,
+        );
+
+        let (waker, injector) = {
+            let vcpu = machine.create_vcpu(0).expect("Failed to create vcpu");
+            (vcpu.waker(), vcpu.injector())
+            // `vcpu` is dropped here; `tid` is cleared to 0.
+        };
+
+        // Calling kick(), stop(), and request_debug_dump() after Vcpu drop must be safe no-ops.
+        waker.kick().expect("waker kick after drop");
+        waker.stop().expect("waker stop after drop");
+        waker.request_debug_dump();
+        assert!(waker.take_debug_dump_request());
+        assert!(!waker.take_debug_dump_request());
+
+        injector.kick().expect("injector kick after drop");
+        injector.stop().expect("injector stop after drop");
+        injector.request_debug_dump();
+        assert!(injector.take_debug_dump_request());
+    }
+
+    #[test]
+    fn test_concurrent_vcpu_run_and_pic_send_msi_no_aliasing() {
+        let backend = Arc::new(MockBackend::new());
+        for _ in 0..32 {
+            backend.queue_run_behavior(|exit| {
+                exit.reason = crate::system::nvmm::sys::NVMM_EXIT_IO;
+                exit.u.io.port = 0x80;
+                exit.u.io.in_ = false;
+                exit.u.io.operand_size = 1;
+                exit.u.io.npc = 0x1000;
+                0
+            });
+        }
+
+        let machine = Machine::new(
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        );
+        // SAFETY: `machine` outlives `pic` (both live in the thread::scope below).
+        let pic = unsafe { crate::devices::pic::Pic::new(machine.raw_ptr(), backend.clone()) };
+        let mut vcpu = machine.create_vcpu(0).expect("create vcpu");
+        let mut exit_struct =
+            Box::new(unsafe { std::mem::zeroed::<crate::system::nvmm::sys::NvmmX64Exit>() });
+        vcpu.raw.0.exit = &mut *exit_struct;
+
+        std::thread::scope(|s| {
+            let msi_thread = s.spawn(|| {
+                for i in 0..32u32 {
+                    pic.send_msi(0xFEE0_0000, 0x40 + i);
+                }
+            });
+            for _ in 0..32 {
+                let exit = vcpu.run().expect("vcpu run");
+                assert!(matches!(exit, VmExit::Io { port: 0x80, .. }));
+            }
+            msi_thread.join().expect("msi thread join");
+        });
+
+        assert_eq!(backend.msi_log.lock().unwrap().len(), 32);
     }
 }

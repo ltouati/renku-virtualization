@@ -43,7 +43,7 @@ use crate::system::backend::HypervisorBackend;
 use std::sync::{Arc, Mutex};
 
 pub struct Lapic<B: HypervisorBackend> {
-    machine: *mut B::MachineHandle,
+    machine: *const B::MachineHandle,
     vcpu: *mut B::VcpuHandle,
     backend: Arc<B>,
     #[allow(dead_code)]
@@ -54,8 +54,14 @@ unsafe impl<B: HypervisorBackend> Send for Lapic<B> {}
 unsafe impl<B: HypervisorBackend> Sync for Lapic<B> {}
 
 impl<B: HypervisorBackend> Lapic<B> {
-    pub fn new(
-        machine: *mut B::MachineHandle,
+    /// Construct a `Lapic` device backed by raw hypervisor machine/vCPU handles.
+    ///
+    /// # Safety
+    /// - `machine` must be non-null and remain valid for the entire lifetime of `Self`.
+    /// - `vcpu` must be non-null, remain valid for the entire lifetime of `Self`, and must not
+    ///   be concurrently aliased by any `&mut B::VcpuHandle` (e.g. inside `VcpuRunner`).
+    pub unsafe fn new(
+        machine: *const B::MachineHandle,
         vcpu: *mut B::VcpuHandle,
         backend: Arc<B>,
         ioapic: Option<Arc<Mutex<Ioapic<B>>>>,
@@ -76,7 +82,7 @@ impl<B: HypervisorBackend> Lapic<B> {
     pub fn read_reg(&self, offset: u64) -> u32 {
         unsafe {
             self.backend
-                .vlapic_read(&mut *self.machine, &mut *self.vcpu, offset)
+                .vlapic_read(&*self.machine, &mut *self.vcpu, offset)
                 .unwrap_or(0) as u32
         }
     }
@@ -87,7 +93,7 @@ impl<B: HypervisorBackend> Lapic<B> {
         }
         unsafe {
             let _ = self.backend.vlapic_write(
-                &mut *self.machine,
+                &*self.machine,
                 &mut *self.vcpu,
                 offset,
                 u64::from(val),
