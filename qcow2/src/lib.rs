@@ -27,6 +27,7 @@ const MAX_L2_CACHE_ENTRIES: usize = 512;
 const MAX_FREE_CLUSTERS: usize = 65_536;
 const MAX_COMPACT_RELOCATIONS_PER_CALL: usize = 256;
 const MAX_COMPACT_OWNERS: usize = 65_536;
+const MAX_COMPACT_L2_SCANS: usize = 256;
 
 fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg.into())
@@ -99,6 +100,10 @@ pub struct Qcow2Image {
     l2_clusters: HashSet<u64>,
     cluster_scratch: Vec<u8>,
     dirty_since_flush: bool,
+    #[cfg(test)]
+    compact_calls: usize,
+    #[cfg(test)]
+    compact_l2_scans: usize,
 }
 
 impl Qcow2Image {
@@ -348,6 +353,10 @@ impl Qcow2Image {
             l2_clusters: live_l2_clusters,
             cluster_scratch: Vec::new(),
             dirty_since_flush: false,
+            #[cfg(test)]
+            compact_calls: 0,
+            #[cfg(test)]
+            compact_l2_scans: 0,
         })
     }
 
@@ -543,7 +552,7 @@ impl Qcow2Image {
         Ok(())
     }
 
-    fn load_l2_table(&mut self, l2_offset: u64) -> io::Result<&Vec<u64>> {
+    fn ensure_l2_cached(&mut self, l2_offset: u64) -> io::Result<()> {
         self.validate_cluster_offset(l2_offset)?;
         if !self.l2_cache.contains_key(&l2_offset) {
             if self.l2_cache.len() >= MAX_L2_CACHE_ENTRIES
@@ -559,6 +568,11 @@ impl Qcow2Image {
             }
             self.l2_cache.insert(l2_offset, entries);
         }
+        Ok(())
+    }
+
+    fn load_l2_table(&mut self, l2_offset: u64) -> io::Result<&Vec<u64>> {
+        self.ensure_l2_cached(l2_offset)?;
         Ok(&self.l2_cache[&l2_offset])
     }
 
@@ -669,11 +683,21 @@ impl Qcow2Image {
     /// Relocate live data/L2 clusters sitting behind discarded holes so trailing
     /// space can be truncated with `set_len` (reclaiming real blocks on RenkuOS BFS).
     fn compact_tail_and_shrink(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.compact_calls += 1;
+        }
         self.shrink_trailing_free_clusters()?;
         let Some(&lowest_free) = self.free_clusters.first() else {
             return Ok(());
         };
-        if lowest_free >= self.next_free_offset {
+        if lowest_free >= self.next_free_offset || self.next_free_offset <= self.cluster_size {
+            return Ok(());
+        }
+        if self
+            .reserved_meta
+            .contains(&(self.next_free_offset - self.cluster_size))
+        {
             return Ok(());
         }
 
@@ -697,6 +721,7 @@ impl Qcow2Image {
             true
         };
         let l1_len = self.l1_table.len();
+        let mut l2_scans = 0usize;
         for l1_idx in 0..l1_len {
             let l2_off = self.l1_table[l1_idx] & QCOW2_OFFSET_MASK;
             if l2_off == 0 {
@@ -708,8 +733,19 @@ impl Qcow2Image {
             {
                 return Ok(());
             }
-            let l2_entries = self.load_l2_table(l2_off)?.clone();
-            for (l2_idx, entry) in l2_entries.into_iter().enumerate() {
+            if l2_scans >= MAX_COMPACT_L2_SCANS {
+                // Abort compaction cleanly rather than scanning unbounded L2 tables
+                // or relocating with an incomplete owners map.
+                return Ok(());
+            }
+            l2_scans += 1;
+            #[cfg(test)]
+            {
+                self.compact_l2_scans += 1;
+            }
+            self.ensure_l2_cached(l2_off)?;
+            let l2_entries = &self.l2_cache[&l2_off];
+            for (l2_idx, &entry) in l2_entries.iter().enumerate() {
                 if (entry & QCOW2_OFLAG_COMPRESSED) != 0 {
                     continue;
                 }
@@ -971,73 +1007,85 @@ impl Qcow2Image {
         Ok(())
     }
 
-    /// Discard (TRIM) `[guest_offset, guest_offset + len)`. Releases every full cluster
-    /// strictly covered by the range, recycles it for future allocations, and truncates
-    /// trailing freed clusters from the host file (reclaiming real BFS blocks!).
-    pub fn discard(&mut self, guest_offset: u64, len: u64) -> io::Result<()> {
+    /// Discard (TRIM) multiple `[guest_offset, guest_offset + len)` ranges in a single batch.
+    /// Releases every full cluster strictly covered by each range, recycles it for future
+    /// allocations, and runs tail compaction at most once after all ranges are processed.
+    pub fn discard_ranges(&mut self, ranges: &[(u64, u64)]) -> io::Result<()> {
         if self.read_only {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "QCOW2 image is read-only",
             ));
         }
-        if len == 0 {
-            return Ok(());
-        }
-        let end = guest_offset
-            .checked_add(len)
-            .ok_or_else(|| invalid_data("QCOW2 discard offset overflow"))?;
-        if end > self.virtual_size {
-            return Err(invalid_data("QCOW2 discard past virtual disk end"));
+
+        // Validate all ranges up-front before modifying metadata.
+        for &(guest_offset, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let end = guest_offset
+                .checked_add(len)
+                .ok_or_else(|| invalid_data("QCOW2 discard offset overflow"))?;
+            if end > self.virtual_size {
+                return Err(invalid_data("QCOW2 discard past virtual disk end"));
+            }
         }
 
-        // Only free clusters completely covered by [guest_offset, end).
-        let first_full_cluster = guest_offset.div_ceil(self.cluster_size);
-        let last_full_cluster_excl = end / self.cluster_size;
-        if first_full_cluster >= last_full_cluster_excl {
-            return Ok(());
-        }
-
-        let mut cluster_idx = first_full_cluster;
         let mut freed_any = false;
-        while cluster_idx < last_full_cluster_excl {
-            let l1_idx = (cluster_idx / self.l2_entries) as usize;
-            let l2_idx = (cluster_idx % self.l2_entries) as usize;
-            let l2_off = self.l1_table.get(l1_idx).copied().unwrap_or(0) & QCOW2_OFFSET_MASK;
-            if l2_off == 0 {
-                // Jump straight to the start of the next L1 entry (avoids O(virtual_size) CPU DoS).
-                let next_l1_start = ((l1_idx as u64).saturating_add(1)).saturating_mul(self.l2_entries);
-                cluster_idx = next_l1_start.max(cluster_idx + 1);
+        for &(guest_offset, len) in ranges {
+            if len == 0 {
                 continue;
             }
-            let l2_entry = self.load_l2_table(l2_off)?[l2_idx];
-            if (l2_entry & QCOW2_OFLAG_COMPRESSED) != 0 {
+            let end = guest_offset + len;
+
+            // Only free clusters completely covered by [guest_offset, end).
+            let first_full_cluster = guest_offset.div_ceil(self.cluster_size);
+            let last_full_cluster_excl = end / self.cluster_size;
+            if first_full_cluster >= last_full_cluster_excl {
+                continue;
+            }
+
+            let mut cluster_idx = first_full_cluster;
+            while cluster_idx < last_full_cluster_excl {
+                let l1_idx = (cluster_idx / self.l2_entries) as usize;
+                let l2_idx = (cluster_idx % self.l2_entries) as usize;
+                let l2_off = self.l1_table.get(l1_idx).copied().unwrap_or(0) & QCOW2_OFFSET_MASK;
+                if l2_off == 0 {
+                    // Jump straight to the start of the next L1 entry (avoids O(virtual_size) CPU DoS).
+                    let next_l1_start =
+                        ((l1_idx as u64).saturating_add(1)).saturating_mul(self.l2_entries);
+                    cluster_idx = next_l1_start.max(cluster_idx + 1);
+                    continue;
+                }
+                let l2_entry = self.load_l2_table(l2_off)?[l2_idx];
+                if (l2_entry & QCOW2_OFLAG_COMPRESSED) != 0 {
+                    cluster_idx += 1;
+                    continue;
+                }
+                let data_off = l2_entry & QCOW2_OFFSET_MASK;
+                if data_off == 0 {
+                    cluster_idx += 1;
+                    continue;
+                }
+                self.validate_data_cluster_offset(data_off)?;
+                if (l2_entry & QCOW2_OFLAG_COPIED) == 0 {
+                    cluster_idx += 1;
+                    continue;
+                }
+                // Clear L2 entry -> unallocated (reads as zeroes), decrement refcount -> 0, recycle cluster.
+                self.file
+                    .write_all_at(&0u64.to_be_bytes(), l2_off + (l2_idx as u64) * 8)?;
+                if let Some(cached) = self.l2_cache.get_mut(&l2_off) {
+                    cached[l2_idx] = 0;
+                }
+                self.set_refcount(data_off, 0)?;
+                if self.free_clusters.len() < MAX_FREE_CLUSTERS {
+                    self.free_clusters.insert(data_off);
+                }
+                self.dirty_since_flush = true;
+                freed_any = true;
                 cluster_idx += 1;
-                continue;
             }
-            let data_off = l2_entry & QCOW2_OFFSET_MASK;
-            if data_off == 0 {
-                cluster_idx += 1;
-                continue;
-            }
-            self.validate_data_cluster_offset(data_off)?;
-            if (l2_entry & QCOW2_OFLAG_COPIED) == 0 {
-                cluster_idx += 1;
-                continue;
-            }
-            // Clear L2 entry -> unallocated (reads as zeroes), decrement refcount -> 0, recycle cluster.
-            self.file
-                .write_all_at(&0u64.to_be_bytes(), l2_off + (l2_idx as u64) * 8)?;
-            if let Some(cached) = self.l2_cache.get_mut(&l2_off) {
-                cached[l2_idx] = 0;
-            }
-            self.set_refcount(data_off, 0)?;
-            if self.free_clusters.len() < MAX_FREE_CLUSTERS {
-                self.free_clusters.insert(data_off);
-            }
-            self.dirty_since_flush = true;
-            freed_any = true;
-            cluster_idx += 1;
         }
 
         if freed_any {
@@ -1045,6 +1093,13 @@ impl Qcow2Image {
         } else {
             Ok(())
         }
+    }
+
+    /// Discard (TRIM) `[guest_offset, guest_offset + len)`. Releases every full cluster
+    /// strictly covered by the range, recycles it for future allocations, and truncates
+    /// trailing freed clusters from the host file (reclaiming real BFS blocks!).
+    pub fn discard(&mut self, guest_offset: u64, len: u64) -> io::Result<()> {
+        self.discard_ranges(&[(guest_offset, len)])
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
@@ -1381,6 +1436,116 @@ mod tests {
         let open_err = Qcow2Image::open(f4, true).err().expect("duplicate L2 must fail open");
         assert_eq!(open_err.kind(), ErrorKind::InvalidData);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_qcow2_discard_ranges_runs_single_compaction() {
+        let path = tmp_path("discard_ranges_single");
+        let mut img = Qcow2Image::create_empty(&path, 8 * 1024 * 1024).unwrap();
+        let cs = img.cluster_size();
+
+        // Allocate 16 clusters plus 1 tail cluster that stays live.
+        for c in 0..17u64 {
+            img.write_at(c * cs, &vec![(c as u8) + 1; cs as usize])
+                .unwrap();
+        }
+        let peak_host = img.host_size().unwrap();
+        img.compact_calls = 0;
+
+        let ranges: Vec<(u64, u64)> = (0..16u64).map(|c| (c * cs, cs)).collect();
+        img.discard_ranges(&ranges).unwrap();
+
+        assert_eq!(
+            img.compact_calls, 1,
+            "multi-segment discard_ranges must compact at most once"
+        );
+        assert!(
+            img.host_size().unwrap() <= peak_host - 16 * cs,
+            "tail compaction must still reclaim all 16 discarded clusters"
+        );
+        let mut tail_buf = vec![0u8; cs as usize];
+        img.read_at(16 * cs, &mut tail_buf).unwrap();
+        assert!(tail_buf.iter().all(|&b| b == 17));
+        img.flush().unwrap();
+        drop(img);
+
+        assert_qemu_img_check(&path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_qcow2_compact_short_circuits_on_reserved_meta_tail() {
+        let path = tmp_path("compact_reserved_tail");
+        // cluster_bits=10 (1 KiB clusters): 512 refcounts per refcount block.
+        let mut img =
+            Qcow2Image::create_empty_with_cluster_bits(&path, 2 * 1024 * 1024, 10).unwrap();
+        let cs = img.cluster_size();
+        let blk = vec![0xABu8; cs as usize];
+
+        // Write at least one cluster, then keep writing until a newly allocated refcount block
+        // sits at the exact tail cluster.
+        let mut wrote = 0u64;
+        loop {
+            img.write_at(wrote * cs, &blk).unwrap();
+            wrote += 1;
+            if img.reserved_meta.contains(&(img.next_free_offset - cs)) {
+                break;
+            }
+            assert!(wrote < 600, "expected refcount block allocation before 600 clusters");
+        }
+
+        img.compact_calls = 0;
+        img.compact_l2_scans = 0;
+        img.discard(0, cs).unwrap();
+
+        assert_eq!(img.compact_calls, 1);
+        assert_eq!(
+            img.compact_l2_scans, 0,
+            "compaction must short-circuit before scanning L1/L2 when tail is reserved metadata"
+        );
+        img.flush().unwrap();
+        drop(img);
+
+        assert_qemu_img_check(&path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_qcow2_compact_caps_l2_table_scans() {
+        let path = tmp_path("compact_l2_cap");
+        // cluster_bits=9 (512 B clusters, 64 entries per L2 -> 32 KiB per L1 entry).
+        // 16 MiB virtual size -> 512 L1 entries.
+        let mut img =
+            Qcow2Image::create_empty_with_cluster_bits(&path, 16 * 1024 * 1024, 9).unwrap();
+        let cs = img.cluster_size();
+        let l1_stride = cs * img.l2_entries;
+        let blk = vec![0x5Cu8; cs as usize];
+
+        // Populate MAX_COMPACT_L2_SCANS + 10 distinct L2 tables.
+        let num_l2 = MAX_COMPACT_L2_SCANS + 10;
+        for i in 0..num_l2 {
+            img.write_at((i as u64) * l1_stride, &blk).unwrap();
+        }
+        // Ensure the tail cluster is a data cluster (not a refcount block).
+        if img.reserved_meta.contains(&(img.next_free_offset - cs)) {
+            img.write_at(cs, &blk).unwrap();
+        }
+        assert!(!img.reserved_meta.contains(&(img.next_free_offset - cs)));
+
+        img.compact_calls = 0;
+        img.compact_l2_scans = 0;
+        img.discard(0, cs).unwrap();
+
+        assert_eq!(img.compact_calls, 1);
+        assert_eq!(
+            img.compact_l2_scans, MAX_COMPACT_L2_SCANS,
+            "compaction must cap L2 table scans at MAX_COMPACT_L2_SCANS"
+        );
+        img.flush().unwrap();
+        drop(img);
+
+        assert_qemu_img_check(&path);
         let _ = std::fs::remove_file(&path);
     }
 }

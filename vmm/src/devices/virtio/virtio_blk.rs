@@ -54,6 +54,24 @@ struct SharedState<B: HypervisorBackend> {
     guest_mem: Option<GuestMemoryMmap>,
 }
 
+/// Explicit host-configured disk image format for `BlockDevice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFormat {
+    Raw,
+    Qcow2,
+}
+
+impl DiskFormat {
+    /// Determine disk format from host file path extension (case-insensitive `.qcow2`).
+    #[must_use]
+    pub fn from_path(path: &std::path::Path) -> Self {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("qcow2") => Self::Qcow2,
+            _ => Self::Raw,
+        }
+    }
+}
+
 /// Backing storage for `BlockDevice`: raw host file, thin-provisioned QCOW2 image, or read-only memory.
 #[allow(clippy::large_enum_variant)]
 enum BlockBacking {
@@ -84,31 +102,29 @@ pub struct BlockDevice<B: HypervisorBackend> {
     injector: Option<VcpuInjector<B>>,
     telemetry: Option<Arc<VmmTelemetry>>,
     worker_signal: Arc<(Mutex<WorkerSignal>, Condvar)>,
-    worker_active: AtomicBool,
+    worker_active: Arc<AtomicBool>,
     worker: Mutex<Option<BlkWorkerHandle>>,
 }
 
 impl<B: HypervisorBackend> BlockDevice<B> {
+    /// Open a block device strictly as a fixed-size raw disk image.
+    ///
+    /// Never probes guest-writable sector 0 magic bytes; callers that want QCOW2
+    /// must opt in explicitly via [`Self::new_qcow2`] or [`Self::new_with_format`].
     pub fn new(disk_file: File) -> anyhow::Result<Self> {
-        if qcow2::is_qcow2_file(&disk_file)? {
-            let img = qcow2::Qcow2Image::open(disk_file, false)?;
-            let virtual_size = img.virtual_size();
-            let host_size = img.host_size().unwrap_or(0);
-            let discard_align =
-                (img.cluster_size() >> SECTOR_SHIFT).clamp(1, u64::from(u32::MAX)) as u32;
-            log::info!(
-                "VirtIO Block: opened thin-provisioned QCOW2 disk (virtual={} MiB, host={} KiB, cluster={} KiB)",
-                virtual_size / (1024 * 1024),
-                host_size / 1024,
-                img.cluster_size() / 1024
-            );
-            return Self::from_backing(
-                BlockBacking::Qcow2(img),
-                virtual_size,
-                false,
-                discard_align,
-            );
+        Self::new_raw(disk_file)
+    }
+
+    /// Open a block device using an explicit host-configured [`DiskFormat`].
+    pub fn new_with_format(disk_file: File, format: DiskFormat) -> anyhow::Result<Self> {
+        match format {
+            DiskFormat::Raw => Self::new_raw(disk_file),
+            DiskFormat::Qcow2 => Self::new_qcow2(disk_file),
         }
+    }
+
+    /// Open a fixed-size raw disk image.
+    pub fn new_raw(disk_file: File) -> anyhow::Result<Self> {
         let metadata = disk_file.metadata()?;
         let disk_size = metadata.len();
         Self::from_backing(
@@ -120,6 +136,27 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             disk_size,
             false,
             8,
+        )
+    }
+
+    /// Open a thin-provisioned QCOW2 v2/v3 virtual disk image.
+    pub fn new_qcow2(disk_file: File) -> anyhow::Result<Self> {
+        let img = qcow2::Qcow2Image::open(disk_file, false)?;
+        let virtual_size = img.virtual_size();
+        let host_size = img.host_size().unwrap_or(0);
+        let discard_align =
+            (img.cluster_size() >> SECTOR_SHIFT).clamp(1, u64::from(u32::MAX)) as u32;
+        log::info!(
+            "VirtIO Block: opened thin-provisioned QCOW2 disk (virtual={} MiB, host={} KiB, cluster={} KiB)",
+            virtual_size / (1024 * 1024),
+            host_size / 1024,
+            img.cluster_size() / 1024
+        );
+        Self::from_backing(
+            BlockBacking::Qcow2(img),
+            virtual_size,
+            false,
+            discard_align,
         )
     }
 
@@ -195,7 +232,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             injector: None,
             telemetry: None,
             worker_signal: Arc::new((Mutex::new(WorkerSignal::default()), Condvar::new())),
-            worker_active: AtomicBool::new(false),
+            worker_active: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         })
     }
@@ -625,13 +662,9 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                 }
             }
             BlockBacking::Qcow2(img) => {
-                for (byte_offset, byte_len) in ranges {
-                    if let Err(e) = img.discard(byte_offset, byte_len) {
-                        log::error!(
-                            "VirtIO Block QCOW2 DISCARD failed at {byte_offset}+{byte_len}: {e}"
-                        );
-                        return VIRTIO_BLK_S_IOERR;
-                    }
+                if let Err(e) = img.discard_ranges(&ranges) {
+                    log::error!("VirtIO Block QCOW2 DISCARD failed: {e}");
+                    return VIRTIO_BLK_S_IOERR;
                 }
             }
             BlockBacking::MemoryReadOnly(_) => return VIRTIO_BLK_S_IOERR,
@@ -831,12 +864,14 @@ impl<B: HypervisorBackend + 'static> VirtioDeviceActions for BlockDevice<B> {
             sig.stop = false;
             sig.pending_queues = 0;
         }
+        self.worker_active.store(true, Ordering::Release);
         let signal_w = self.worker_signal.clone();
         let state_w = self.state.clone();
         let backing_w = self.backing.clone();
         let telemetry_w = self.telemetry.clone();
+        let worker_active_w = self.worker_active.clone();
 
-        let join = thread::Builder::new()
+        let join = match thread::Builder::new()
             .name("vmm-blk-worker".to_string())
             .spawn(move || {
                 let mut scratch = Vec::with_capacity(128 * 1024);
@@ -857,23 +892,32 @@ impl<B: HypervisorBackend + 'static> VirtioDeviceActions for BlockDevice<B> {
                     };
 
                     for q_idx in 0..32usize {
+                        if !worker_active_w.load(Ordering::Acquire) {
+                            break;
+                        }
                         if (mask & (1u32 << q_idx)) != 0 {
-                            while Self::process_queue_batch(
-                                &state_w,
-                                &backing_w,
-                                telemetry_w.as_deref(),
-                                q_idx,
-                                &mut scratch,
-                                &mut completions,
-                            ) {}
+                            while worker_active_w.load(Ordering::Acquire)
+                                && Self::process_queue_batch(
+                                    &state_w,
+                                    &backing_w,
+                                    telemetry_w.as_deref(),
+                                    q_idx,
+                                    &mut scratch,
+                                    &mut completions,
+                                )
+                            {}
                         }
                     }
                 }
-            })
-            .map_err(|e| anyhow::anyhow!("Failed to spawn vmm-blk-worker: {e}"))?;
+            }) {
+            Ok(join) => join,
+            Err(e) => {
+                self.worker_active.store(false, Ordering::Release);
+                return Err(anyhow::anyhow!("Failed to spawn vmm-blk-worker: {e}"));
+            }
+        };
 
         *self.worker.lock().expect("Poisoned blk worker lock") = Some(BlkWorkerHandle { join });
-        self.worker_active.store(true, Ordering::Release);
         log::debug!("VirtIO Block Activated (Async Worker Mode)");
         Ok(())
     }
@@ -1176,7 +1220,7 @@ mod tests {
     }
 
     #[test]
-    fn test_block_device_qcow2_auto_detect_io_and_discard() {
+    fn test_block_device_qcow2_explicit_io_and_discard() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("disk64g.qcow2");
         let virtual_size = 64u64 * 1024 * 1024 * 1024;
@@ -1187,7 +1231,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let dev = BlockDevice::<MockBackend>::new(file).unwrap();
+        let dev = BlockDevice::<MockBackend>::new_qcow2(file).unwrap();
 
         {
             let state = dev.state.lock().unwrap();
@@ -1271,5 +1315,160 @@ mod tests {
         assert_eq!(st, VIRTIO_BLK_S_OK as u8);
         mem.read_slice(&mut got, GuestAddress(0x1000)).unwrap();
         assert!(got.iter().all(|&b| b == 0x00));
+    }
+
+    #[test]
+    fn test_disk_format_from_path_and_raw_rejects_qcow2_magic_quota_bypass() {
+        use std::path::Path;
+
+        assert_eq!(DiskFormat::from_path(Path::new("/tmp/rootfs.qcow2")), DiskFormat::Qcow2);
+        assert_eq!(DiskFormat::from_path(Path::new("/tmp/rootfs.QCOW2")), DiskFormat::Qcow2);
+        assert_eq!(DiskFormat::from_path(Path::new("/tmp/rootfs.Qcow2")), DiskFormat::Qcow2);
+        assert_eq!(DiskFormat::from_path(Path::new("/tmp/rootfs.raw")), DiskFormat::Raw);
+        assert_eq!(DiskFormat::from_path(Path::new("/tmp/rootfs.img")), DiskFormat::Raw);
+        assert_eq!(DiskFormat::from_path(Path::new("/tmp/rootfs")), DiskFormat::Raw);
+
+        // Create a valid 64 GiB QCOW2 v3 image and copy its header + metadata into a 1 MiB raw file.
+        let dir = tempfile::tempdir().unwrap();
+        let qcow2_path = dir.path().join("spoof.qcow2");
+        let raw_path = dir.path().join("disk1m.raw");
+        let virtual_size = 64u64 * 1024 * 1024 * 1024;
+        drop(qcow2::Qcow2Image::create_empty(&qcow2_path, virtual_size).unwrap());
+
+        let qcow2_bytes = std::fs::read(&qcow2_path).unwrap();
+        let raw_size = 1024 * 1024u64;
+        let mut raw_buf = vec![0u8; raw_size as usize];
+        raw_buf[..qcow2_bytes.len()].copy_from_slice(&qcow2_bytes);
+        std::fs::write(&raw_path, &raw_buf).unwrap();
+
+        // Confirm the raw file indeed starts with valid QCOW2 magic.
+        let probe_file = File::open(&raw_path).unwrap();
+        assert!(qcow2::is_qcow2_file(&probe_file).unwrap());
+        drop(probe_file);
+
+        // Opening via `new_raw` (and `new`) must keep 1 MiB raw capacity and reject OOB writes.
+        for use_new in [false, true] {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&raw_path)
+                .unwrap();
+            let dev = if use_new {
+                BlockDevice::<MockBackend>::new(file).unwrap()
+            } else {
+                BlockDevice::<MockBackend>::new_raw(file).unwrap()
+            };
+
+            {
+                let state = dev.state.lock().unwrap();
+                let cfg: virtio_blk_config =
+                    unsafe { std::ptr::read_unaligned(state.config.config_space.as_ptr().cast()) };
+                assert_eq!(u64::from_le(cfg.capacity), raw_size >> SECTOR_SHIFT);
+            }
+
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+            let mut backing = dev.backing.lock().unwrap();
+            assert!(matches!(
+                *backing,
+                BlockBacking::File { size, .. } if size == raw_size
+            ));
+
+            // Writing past 1 MiB (sector 2048) must fail with IOERR and never grow the host file.
+            let oob_write = ParsedRequest {
+                request_type: RequestType::Out,
+                sector: raw_size >> SECTOR_SHIFT,
+                status_addr: GuestAddress(0x100),
+                data_segments: vec![DataSegment::Write {
+                    data: vec![0xEE; 512],
+                }],
+                read_error: false,
+            };
+            let (_, st) =
+                BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &oob_write, &mem);
+            assert_eq!(st, VIRTIO_BLK_S_IOERR as u8);
+            assert_eq!(std::fs::metadata(&raw_path).unwrap().len(), raw_size);
+        }
+    }
+
+    #[test]
+    fn test_block_device_reset_returns_promptly_under_continuous_ring_refills() {
+        use std::time::{Duration, Instant};
+
+        let mut dev = BlockDevice::<MockBackend>::new_read_only_memory(vec![0u8; 4096]).unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+
+        let desc_addr: u64 = 0x1000;
+        let avail_addr: u64 = 0x2000;
+        let used_addr: u64 = 0x3000;
+        let hdr_addr: u64 = 0x4000;
+        let status_addr: u64 = 0x4100;
+
+        // Write a VirtIO-blk FLUSH header (type = 4, reserved = 0, sector = 0).
+        let mut req_hdr = [0u8; 16];
+        req_hdr[0..4].copy_from_slice(&4u32.to_le_bytes());
+        mem.write_slice(&req_hdr, GuestAddress(hdr_addr)).unwrap();
+
+        // Descriptor 0: 16-byte header -> NEXT -> Descriptor 1: 1-byte writable status.
+        let mut desc0 = [0u8; 16];
+        desc0[0..8].copy_from_slice(&hdr_addr.to_le_bytes());
+        desc0[8..12].copy_from_slice(&16u32.to_le_bytes());
+        desc0[12..14].copy_from_slice(&1u16.to_le_bytes()); // VRING_DESC_F_NEXT
+        desc0[14..16].copy_from_slice(&1u16.to_le_bytes());
+        mem.write_slice(&desc0, GuestAddress(desc_addr)).unwrap();
+
+        let mut desc1 = [0u8; 16];
+        desc1[0..8].copy_from_slice(&status_addr.to_le_bytes());
+        desc1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        desc1[12..14].copy_from_slice(&2u16.to_le_bytes()); // VRING_DESC_F_WRITE
+        desc1[14..16].copy_from_slice(&0u16.to_le_bytes());
+        mem.write_slice(&desc1, GuestAddress(desc_addr + 16))
+            .unwrap();
+
+        // Point all 256 avail ring entries to descriptor head 0.
+        for i in 0..256u64 {
+            mem.write_obj(0u16, GuestAddress(avail_addr + 4 + i * 2))
+                .unwrap();
+        }
+        mem.write_obj(128u16, GuestAddress(avail_addr + 2)).unwrap();
+
+        {
+            let mut state = dev.state.lock().unwrap();
+            let q = &mut state.config.queues[0];
+            q.set_desc_table_address(Some(desc_addr as u32), Some((desc_addr >> 32) as u32));
+            q.set_avail_ring_address(Some(avail_addr as u32), Some((avail_addr >> 32) as u32));
+            q.set_used_ring_address(Some(used_addr as u32), Some((used_addr >> 32) as u32));
+            q.set_ready(true);
+        }
+
+        dev.set_memory(mem.clone());
+        dev.activate().unwrap();
+
+        // Continuously advance avail.idx from a simulated second vCPU.
+        let stop_refill = Arc::new(AtomicBool::new(false));
+        let stop_refill_w = stop_refill.clone();
+        let mem_w = mem.clone();
+        let refill_thread = thread::spawn(move || {
+            let mut idx = 128u16;
+            while !stop_refill_w.load(Ordering::Relaxed) {
+                idx = idx.wrapping_add(64);
+                let _ = mem_w.write_obj(idx, GuestAddress(avail_addr + 2));
+                thread::yield_now();
+            }
+        });
+
+        dev.queue_notify(0);
+        thread::sleep(Duration::from_millis(5));
+
+        let start = Instant::now();
+        dev.reset().unwrap();
+        let elapsed = start.elapsed();
+
+        stop_refill.store(true, Ordering::Relaxed);
+        refill_thread.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "BlockDevice::reset() stalled under concurrent ring refills ({elapsed:?})"
+        );
     }
 }
