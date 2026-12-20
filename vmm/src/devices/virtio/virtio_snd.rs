@@ -1207,10 +1207,12 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioSndDevice<B> {
             SND_CONTROL_Q => self.process_controlq(),
             SND_TX_Q => {
                 self.ensure_worker_started();
+                let _guard = self.state.lock().expect("Poisoned snd lock");
                 self.cvar.notify_all();
             }
             SND_RX_Q => {
                 self.ensure_worker_started();
+                let _guard = self.state.lock().expect("Poisoned snd lock");
                 self.rx_cvar.notify_all();
             }
             SND_EVENT_Q => {}
