@@ -34,12 +34,12 @@ pub const VENUS_CTX_FLAG_VIRGL_VENUS: u32 = 1 << 0;
 const VENUS_BLOB_SYNC_TO_DEVICE: u32 = 1;
 const VENUS_BLOB_SYNC_FROM_DEVICE: u32 = 2;
 
-/// VirtIO-GPU PCI host-visible shared memory BAR2 default GPA & size (128 MiB, aligned).
-/// Placed at `0xE800_0000..0xF000_0000` to avoid colliding with Modern PCI BAR0s
-/// (`0xE000_0000..0xE003_8000`), IVSHMEM BAR2 (`0xE400_0000..0xE600_0000`),
+/// VirtIO-GPU PCI host-visible shared memory BAR2 default GPA & size (512 MiB, 64-bit aligned).
+/// Placed in 64-bit high-MMIO at `0x4_0000_0000..0x4_2000_0000` (16 GiB) well above
+/// guest RAM, Modern PCI BAR0s (`0xE000_0000`), IVSHMEM (`0xE400_0000`),
 /// IOAPIC (`0xFEC0_0000`), and LAPIC (`0xFEE0_0000`).
-pub const VIRTIO_GPU_SHM_BAR2_GPA: u64 = 0xE800_0000;
-pub const VIRTIO_GPU_SHM_BAR2_SIZE: u64 = 128 * 1024 * 1024;
+pub const VIRTIO_GPU_SHM_BAR2_GPA: u64 = 0x4_0000_0000;
+pub const VIRTIO_GPU_SHM_BAR2_SIZE: u64 = 512 * 1024 * 1024;
 /// Matches `VIRTIO_GPU_SHM_ID_HOST_VISIBLE = 1` in `include/uapi/linux/virtio_gpu.h`
 /// (`0` is `VIRTIO_GPU_SHM_ID_UNDEFINED`).
 pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: u8 = 1;
@@ -791,9 +791,8 @@ mod tests {
         const {
             assert!(VIRTIO_GPU_SHM_BAR2_SIZE.is_power_of_two());
             assert!(VIRTIO_GPU_SHM_BAR2_GPA.is_multiple_of(VIRTIO_GPU_SHM_BAR2_SIZE));
-            // Must not overlap IVSHMEM (0xE400_0000..0xE600_0000) or IOAPIC (0xFEC0_0000).
-            assert!(VIRTIO_GPU_SHM_BAR2_GPA >= 0xE600_0000);
-            assert!(VIRTIO_GPU_SHM_BAR2_GPA + VIRTIO_GPU_SHM_BAR2_SIZE <= 0xFEC0_0000);
+            // Must live in 64-bit high MMIO above 4 GiB (clear of low MMIO, IVSHMEM, IOAPIC, LAPIC).
+            assert!(VIRTIO_GPU_SHM_BAR2_GPA >= 0x1_0000_0000);
         }
     }
 
