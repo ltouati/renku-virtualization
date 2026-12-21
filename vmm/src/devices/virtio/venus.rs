@@ -686,35 +686,41 @@ impl VenusBackend for DynVenusBackend {
                 if owned.host_ctx_id == host_ctx_id && owned.needs_spilled_sync {
                     let len = owned.blob.size as usize;
                     if owned.sync_shadow.len() == len && !owned.blob.host_ptr.is_null() {
-                        let host_slice =
-                            unsafe { std::slice::from_raw_parts(owned.blob.host_ptr as *const u8, len) };
-                        let mut first_dirty: Option<usize> = None;
-                        let mut last_dirty = 0usize;
+                        let host_slice = unsafe {
+                            std::slice::from_raw_parts(owned.blob.host_ptr as *const u8, len)
+                        };
                         let mut off = 0usize;
                         while off < len {
                             let end = (off + 4096).min(len);
                             if host_slice[off..end] != owned.sync_shadow[off..end] {
-                                if first_dirty.is_none() {
-                                    first_dirty = Some(off);
+                                let start = off;
+                                let mut run_end = end;
+                                while run_end < len {
+                                    let next_end = (run_end + 4096).min(len);
+                                    if host_slice[run_end..next_end]
+                                        == owned.sync_shadow[run_end..next_end]
+                                    {
+                                        break;
+                                    }
+                                    run_end = next_end;
                                 }
-                                last_dirty = end;
-                            }
-                            off = end;
-                        }
-                        if let Some(start) = first_dirty {
-                            let rc = unsafe {
-                                blob_sync(
-                                    self.client,
-                                    host_ctx_id,
-                                    &owned.blob,
-                                    VENUS_BLOB_SYNC_TO_DEVICE,
-                                    start as u64,
-                                    (last_dirty - start) as u64,
-                                )
-                            };
-                            if rc == 0 {
-                                owned.sync_shadow[start..last_dirty]
-                                    .copy_from_slice(&host_slice[start..last_dirty]);
+                                let rc = unsafe {
+                                    blob_sync(
+                                        self.client,
+                                        host_ctx_id,
+                                        &owned.blob,
+                                        VENUS_BLOB_SYNC_TO_DEVICE,
+                                        start as u64,
+                                        (run_end - start) as u64,
+                                    )
+                                };
+                                if rc == 0 {
+                                    owned.sync_shadow[start..run_end]
+                                        .copy_from_slice(&host_slice[start..run_end]);
+                                }
+                                off = run_end;
+                            } else {
+                                off = end;
                             }
                         }
                     } else {
