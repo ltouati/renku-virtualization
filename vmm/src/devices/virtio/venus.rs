@@ -18,8 +18,18 @@ pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4;
 
 /// `VENUS_FEAT_VIRGL_VENUS` from `renku-venus/include/graphics/venus/venus_protocol.h`.
 pub const VENUS_FEAT_VIRGL_VENUS: u32 = 1 << 0;
+/// VirtIO-GPU UAPI guest blob flag allowlist (`MAPPABLE | SHAREABLE | CROSS_DEVICE`).
+const VIRTIO_GPU_BLOB_FLAG_MASK: u32 = 0x7;
 /// `VENUS_BLOB_FLAG_EXACT_RES_ID` from `renku-venus/include/graphics/venus/venus_protocol.h`.
 pub const VENUS_BLOB_FLAG_EXACT_RES_ID: u32 = 1 << 3;
+/// `VENUS_BLOB_FLAG_HOST_SHADOW` from `renku-venus/include/graphics/venus/venus_protocol.h`.
+pub const VENUS_BLOB_FLAG_HOST_SHADOW: u32 = 1 << 16;
+/// `VENUS_BLOB_MEM_HOST3D` from `renku-venus/include/graphics/venus/venus_protocol.h`.
+pub const VENUS_BLOB_MEM_HOST3D: u32 = 2;
+/// `VENUS_BLOB_FLAG_MAPPABLE` from `renku-venus/include/graphics/venus/venus_protocol.h`.
+pub const VENUS_BLOB_FLAG_MAPPABLE: u32 = 1 << 0;
+/// `VENUS_CTX_FLAG_VIRGL_VENUS` from `renku-venus/include/graphics/venus/venus_protocol.h`.
+pub const VENUS_CTX_FLAG_VIRGL_VENUS: u32 = 1 << 0;
 
 /// VirtIO-GPU PCI host-visible shared memory BAR2 default GPA & size (128 MiB, aligned).
 /// Placed at `0xE800_0000..0xF000_0000` to avoid colliding with Modern PCI BAR0s
@@ -192,7 +202,8 @@ type FnDisconnect = unsafe extern "C" fn(*mut c_void);
 type FnInfo = unsafe extern "C" fn(*mut c_void) -> *const VenusRspHello;
 type FnGetCapset =
     unsafe extern "C" fn(*mut c_void, u32, u32, *mut VenusRspGetCapset) -> c_int;
-type FnCtxCreate = unsafe extern "C" fn(*mut c_void, u32, *const c_char, *mut u32) -> c_int;
+type FnCtxCreateEx =
+    unsafe extern "C" fn(*mut c_void, u32, u32, *const c_char, *mut u32) -> c_int;
 type FnCtxDestroy = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
 type FnBlobCreate =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, u64, u64, *mut VenusBlob) -> c_int;
@@ -215,7 +226,7 @@ struct VenusFns {
     dl: *mut c_void,
     disconnect: FnDisconnect,
     get_capset: FnGetCapset,
-    ctx_create: FnCtxCreate,
+    ctx_create_ex: FnCtxCreateEx,
     ctx_destroy: FnCtxDestroy,
     blob_create: FnBlobCreate,
     blob_create_with_id: Option<FnBlobCreateWithId>,
@@ -296,7 +307,7 @@ impl DynVenusBackend {
                     dl,
                     disconnect: load(dl, c"venus_client_disconnect")?,
                     get_capset: load(dl, c"venus_client_get_capset")?,
-                    ctx_create: load(dl, c"venus_client_ctx_create")?,
+                    ctx_create_ex: load(dl, c"venus_client_ctx_create_ex")?,
                     ctx_destroy: load(dl, c"venus_client_ctx_destroy")?,
                     blob_create: load(dl, c"venus_client_blob_create")?,
                     blob_create_with_id: load(dl, c"venus_client_blob_create_with_id").ok(),
@@ -400,6 +411,24 @@ impl Drop for DynVenusBackend {
     }
 }
 
+/// Compute `venus_client_blob_create_with_id` flags for a guest VirtIO-GPU blob.
+/// Masks untrusted guest `blob_flags` to the VirtIO-GPU UAPI allowlist (`0x7`),
+/// always sets `VENUS_BLOB_FLAG_EXACT_RES_ID` so the guest's `res_id` matches
+/// `virglrenderer`'s handle, and adds `VENUS_BLOB_FLAG_HOST_SHADOW` for non-mappable
+/// `HOST3D` device allocations (`blob_id != 0`) so textures/render targets do not
+/// exhaust the per-client BAR4 SHM arena reserved for Venus rings and shmems.
+pub fn venus_blob_create_flags(blob_mem: u32, blob_flags: u32, blob_id: u64) -> u32 {
+    let guest_flags = blob_flags & VIRTIO_GPU_BLOB_FLAG_MASK;
+    if blob_mem == VENUS_BLOB_MEM_HOST3D
+        && blob_id != 0
+        && (guest_flags & VENUS_BLOB_FLAG_MAPPABLE) == 0
+    {
+        guest_flags | VENUS_BLOB_FLAG_EXACT_RES_ID | VENUS_BLOB_FLAG_HOST_SHADOW
+    } else {
+        guest_flags | VENUS_BLOB_FLAG_EXACT_RES_ID
+    }
+}
+
 impl VenusBackend for DynVenusBackend {
     fn get_capset_info(&mut self) -> (u32, u32) {
         (self.capset_version, self.capset_data.len() as u32)
@@ -420,9 +449,10 @@ impl VenusBackend for DynVenusBackend {
         let cname = CString::new(clean).unwrap_or_else(|_| CString::new("rsl-venus").unwrap());
         let mut host_ctx_id = 0u32;
         let rc = unsafe {
-            (self.fns.ctx_create)(
+            (self.fns.ctx_create_ex)(
                 self.client,
                 VIRTIO_GPU_CAPSET_VENUS,
+                VENUS_CTX_FLAG_VIRGL_VENUS,
                 cname.as_ptr(),
                 &mut host_ctx_id,
             )
@@ -458,6 +488,7 @@ impl VenusBackend for DynVenusBackend {
             size: 0,
             host_ptr: ptr::null_mut(),
         };
+        let effective_flags = venus_blob_create_flags(blob_mem, blob_flags, blob_id);
         let rc = if let Some(create_with_id) = self.fns.blob_create_with_id {
             unsafe {
                 create_with_id(
@@ -465,7 +496,7 @@ impl VenusBackend for DynVenusBackend {
                     host_ctx_id,
                     guest_res_id,
                     blob_mem,
-                    blob_flags | VENUS_BLOB_FLAG_EXACT_RES_ID,
+                    effective_flags,
                     blob_id,
                     size,
                     &mut blob,
@@ -477,7 +508,7 @@ impl VenusBackend for DynVenusBackend {
                     self.client,
                     host_ctx_id,
                     blob_mem,
-                    blob_flags,
+                    effective_flags & !VENUS_BLOB_FLAG_EXACT_RES_ID,
                     blob_id,
                     size,
                     &mut blob,
@@ -485,6 +516,9 @@ impl VenusBackend for DynVenusBackend {
             }
         };
         if rc != 0 || blob.host_ptr.is_null() || blob.size < size {
+            log::debug!(
+                "VirtIO-GPU Venus: blob_create(ctx={guest_ctx_id}, res={guest_res_id}, mem={blob_mem}, flags={effective_flags:#x}, bid={blob_id}, sz={size}) failed rc={rc}"
+            );
             if blob.resource_id != 0 {
                 unsafe { (self.fns.blob_destroy)(self.client, host_ctx_id, &mut blob) };
             }
@@ -544,5 +578,33 @@ mod tests {
             assert!(VIRTIO_GPU_SHM_BAR2_GPA >= 0xE600_0000);
             assert!(VIRTIO_GPU_SHM_BAR2_GPA + VIRTIO_GPU_SHM_BAR2_SIZE <= 0xFEC0_0000);
         }
+    }
+
+    #[test]
+    fn test_venus_blob_create_flags_routes_non_mappable_host3d_to_host_shadow() {
+        // Ring / reply shmem (blob_id == 0, mappable): exact ID only, stays in BAR4 SHM
+        assert_eq!(
+            venus_blob_create_flags(VENUS_BLOB_MEM_HOST3D, VENUS_BLOB_FLAG_MAPPABLE, 0),
+            VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID
+        );
+        // Mappable HOST3D device allocation (blob_id != 0): exact ID only, page-aligned in BAR4
+        assert_eq!(
+            venus_blob_create_flags(VENUS_BLOB_MEM_HOST3D, VENUS_BLOB_FLAG_MAPPABLE, 57),
+            VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID
+        );
+        // Non-mappable SHAREABLE HOST3D texture (blob_id != 0, flags=0x2): HOST_SHADOW
+        assert_eq!(
+            venus_blob_create_flags(VENUS_BLOB_MEM_HOST3D, 0x2, 221),
+            0x2 | VENUS_BLOB_FLAG_EXACT_RES_ID | VENUS_BLOB_FLAG_HOST_SHADOW
+        );
+        // Untrusted guest cannot spoof host-private HOST_SHADOW on mappable/ring blobs
+        assert_eq!(
+            venus_blob_create_flags(
+                VENUS_BLOB_MEM_HOST3D,
+                VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_HOST_SHADOW | 0xFFFF_0000,
+                0
+            ),
+            VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID
+        );
     }
 }
