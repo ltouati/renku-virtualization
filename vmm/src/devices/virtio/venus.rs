@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::system::backend::HypervisorBackend;
 
@@ -30,6 +30,9 @@ pub const VENUS_BLOB_MEM_HOST3D: u32 = 2;
 pub const VENUS_BLOB_FLAG_MAPPABLE: u32 = 1 << 0;
 /// `VENUS_CTX_FLAG_VIRGL_VENUS` from `renku-venus/include/graphics/venus/venus_protocol.h`.
 pub const VENUS_CTX_FLAG_VIRGL_VENUS: u32 = 1 << 0;
+/// `VENUS_BLOB_SYNC_TO_DEVICE` / `FROM_DEVICE` directions for spilled HOST3D blobs.
+const VENUS_BLOB_SYNC_TO_DEVICE: u32 = 1;
+const VENUS_BLOB_SYNC_FROM_DEVICE: u32 = 2;
 
 /// VirtIO-GPU PCI host-visible shared memory BAR2 default GPA & size (128 MiB, aligned).
 /// Placed at `0xE800_0000..0xF000_0000` to avoid colliding with Modern PCI BAR0s
@@ -122,27 +125,119 @@ pub fn host_supports_shared_blob_mapping() -> bool {
         || crate::system::backend::NvmmBackend::has_hva_attach()
 }
 
-/// Production `HostBlobMapper` backed by NVMM `hva_map`/`gpa_map` and `gpa_unmap`/`hva_unmap`.
+#[cfg(target_os = "haiku")]
+#[repr(C)]
+struct HaikuAreaInfo {
+    area: i32,
+    name: [c_char; 32],
+    size: usize,
+    lock: u32,
+    protection: u32,
+    team: i32,
+    ram_size: u32,
+    copy_count: u32,
+    in_count: u32,
+    out_count: u32,
+    address: *mut c_void,
+}
+
+#[cfg(target_os = "haiku")]
+unsafe extern "C" {
+    fn area_for(addr: *const c_void) -> i32;
+    fn _get_area_info(id: i32, info: *mut HaikuAreaInfo, size: usize) -> i32;
+}
+
+/// Resolve the enclosing Haiku OS area `(base_hva, area_size)` for `hva..hva+size`
+/// so multiple blobs inside the same area (`venus_shm_xfer` or
+/// `venus_host_shadow_pool`) share a single NVMM `hmapping` slot.
+fn resolve_attach_range(hva: usize, size: usize) -> (usize, usize) {
+    #[cfg(target_os = "haiku")]
+    {
+        let id = unsafe { area_for(hva as *const c_void) };
+        if id >= 0 {
+            let mut info: HaikuAreaInfo = unsafe { std::mem::zeroed() };
+            let rc = unsafe { _get_area_info(id, &mut info, std::mem::size_of::<HaikuAreaInfo>()) };
+            let base = info.address as usize;
+            if rc == 0
+                && base != 0
+                && hva >= base
+                && info.size >= size
+                && (hva - base) <= info.size - size
+            {
+                return (base, info.size);
+            }
+        }
+    }
+    (hva, size)
+}
+
+struct AttachedArea {
+    base_hva: usize,
+    size: usize,
+    refcount: usize,
+}
+
+/// Production `HostBlobMapper` backed by NVMM `hva_attach`/`gpa_map` and `gpa_unmap`/`hva_unmap`.
+/// Refcounts enclosing Haiku areas so all blobs inside `venus_shm_xfer` and
+/// `venus_host_shadow_pool` share 2 NVMM `hmapping` slots total instead of
+/// exhausting the kernel's `NVMM_MAX_HMAPPINGS` limit.
 pub struct NvmmBlobMapper<B: HypervisorBackend> {
     backend: Arc<B>,
     mach: Arc<B::MachineHandle>,
+    attached: Mutex<Vec<AttachedArea>>,
 }
 
 impl<B: HypervisorBackend> NvmmBlobMapper<B> {
     pub fn new(backend: Arc<B>, mach: Arc<B::MachineHandle>) -> Self {
-        Self { backend, mach }
+        Self {
+            backend,
+            mach,
+            attached: Mutex::new(Vec::new()),
+        }
     }
 }
 
 impl<B: HypervisorBackend> HostBlobMapper for NvmmBlobMapper<B> {
     unsafe fn map_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32> {
-        let rc = unsafe { self.backend.hva_attach(&self.mach, hva, size) };
-        if rc != 0 {
-            return Err(rc);
+        let (attach_base, attach_size) = resolve_attach_range(hva, size);
+        {
+            let mut attached = self.attached.lock().expect("Poisoned attached lock");
+            if let Some(entry) = attached
+                .iter_mut()
+                .find(|e| e.base_hva == attach_base && e.size == attach_size)
+            {
+                entry.refcount += 1;
+            } else {
+                let rc = unsafe { self.backend.hva_attach(&self.mach, attach_base, attach_size) };
+                if rc != 0 {
+                    log::debug!(
+                        "VirtIO-GPU Venus: hva_attach(base={attach_base:#x}, size={attach_size:#x}, hva={hva:#x}, gpa={gpa:#x}) failed rc={rc}"
+                    );
+                    return Err(rc);
+                }
+                attached.push(AttachedArea {
+                    base_hva: attach_base,
+                    size: attach_size,
+                    refcount: 1,
+                });
+            }
         }
         let rc = unsafe { self.backend.gpa_map(&self.mach, hva, gpa, size, NVMM_PROT_RW) };
         if rc != 0 {
-            let _ = unsafe { self.backend.hva_unmap(&self.mach, hva, size) };
+            log::debug!(
+                "VirtIO-GPU Venus: gpa_map(hva={hva:#x}, gpa={gpa:#x}, size={size:#x}) failed rc={rc}"
+            );
+            let mut attached = self.attached.lock().expect("Poisoned attached lock");
+            if let Some(idx) = attached
+                .iter()
+                .position(|e| e.base_hva == attach_base && e.size == attach_size)
+            {
+                attached[idx].refcount -= 1;
+                if attached[idx].refcount == 0 {
+                    attached.remove(idx);
+                    let _ = unsafe { self.backend.hva_unmap(&self.mach, attach_base, attach_size) };
+                }
+            }
             return Err(rc);
         }
         Ok(())
@@ -150,7 +245,19 @@ impl<B: HypervisorBackend> HostBlobMapper for NvmmBlobMapper<B> {
 
     unsafe fn unmap_blob(&self, hva: usize, gpa: u64, size: usize) -> Result<(), i32> {
         let rc1 = unsafe { self.backend.gpa_unmap(&self.mach, hva, gpa, size) };
-        let rc2 = unsafe { self.backend.hva_unmap(&self.mach, hva, size) };
+        let mut rc2 = 0i32;
+        let mut attached = self.attached.lock().expect("Poisoned attached lock");
+        if let Some(idx) = attached.iter().position(|e| {
+            hva >= e.base_hva && size <= e.size && (hva - e.base_hva) <= e.size - size
+        }) {
+            attached[idx].refcount -= 1;
+            if attached[idx].refcount == 0 {
+                let entry = attached.remove(idx);
+                rc2 = unsafe { self.backend.hva_unmap(&self.mach, entry.base_hva, entry.size) };
+            }
+        } else {
+            rc2 = unsafe { self.backend.hva_unmap(&self.mach, hva, size) };
+        }
         if rc1 != 0 {
             Err(rc1)
         } else if rc2 != 0 {
@@ -210,6 +317,8 @@ type FnBlobCreate =
 type FnBlobCreateWithId =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u64, u64, *mut VenusBlob) -> c_int;
 type FnBlobDestroy = unsafe extern "C" fn(*mut c_void, u32, *mut VenusBlob) -> c_int;
+type FnBlobSync =
+    unsafe extern "C" fn(*mut c_void, u32, *const VenusBlob, u32, u64, u64) -> c_int;
 type FnSubmitCs = unsafe extern "C" fn(
     *mut c_void,
     u32,
@@ -231,6 +340,7 @@ struct VenusFns {
     blob_create: FnBlobCreate,
     blob_create_with_id: Option<FnBlobCreateWithId>,
     blob_destroy: FnBlobDestroy,
+    blob_sync: Option<FnBlobSync>,
     submit_cs: FnSubmitCs,
 }
 
@@ -246,6 +356,14 @@ impl Drop for VenusFns {
 struct OwnedVenusBlob {
     host_ctx_id: u32,
     blob: VenusBlob,
+    /// True only when a mappable HOST3D device blob spilled out of BAR4 SHM
+    /// into a host-RAM shadow area (`shm_offset == 0`) and therefore needs
+    /// explicit `venus_client_blob_sync` around `submit_cs`. Direct BAR4 blobs
+    /// (`shm_offset != 0`) are synced locally inside `venus_guestd` with zero IPC.
+    needs_spilled_sync: bool,
+    /// Last-synced host-RAM snapshot for dirty-range detection on spilled BOs,
+    /// avoiding redundant multi-MiB bounce IPCs for unchanged buffers.
+    sync_shadow: Vec<u8>,
 }
 
 /// Live `libvenus_transport.so` client driving `CAPSET_VENUS` for VirtIO-GPU.
@@ -312,6 +430,7 @@ impl DynVenusBackend {
                     blob_create: load(dl, c"venus_client_blob_create")?,
                     blob_create_with_id: load(dl, c"venus_client_blob_create_with_id").ok(),
                     blob_destroy: load(dl, c"venus_client_blob_destroy")?,
+                    blob_sync: load(dl, c"venus_client_blob_sync").ok(),
                     submit_cs: load(dl, c"venus_client_submit_cs")?,
                 };
                 Ok((connect, info, fns))
@@ -414,15 +533,14 @@ impl Drop for DynVenusBackend {
 /// Compute `venus_client_blob_create_with_id` flags for a guest VirtIO-GPU blob.
 /// Masks untrusted guest `blob_flags` to the VirtIO-GPU UAPI allowlist (`0x7`),
 /// always sets `VENUS_BLOB_FLAG_EXACT_RES_ID` so the guest's `res_id` matches
-/// `virglrenderer`'s handle, and adds `VENUS_BLOB_FLAG_HOST_SHADOW` for non-mappable
-/// `HOST3D` device allocations (`blob_id != 0`) so textures/render targets do not
-/// exhaust the per-client BAR4 SHM arena reserved for Venus rings and shmems.
+/// `virglrenderer`'s handle, and adds `VENUS_BLOB_FLAG_HOST_SHADOW` for all
+/// `HOST3D` device allocations (`blob_id != 0`) so `libvenus_transport.so`
+/// auto-adjusts memory placement (keeping active BOs in BAR4 SHM while
+/// preserving headroom for Venus rings/shmems, and spilling larger or overflow
+/// BOs to host RAM).
 pub fn venus_blob_create_flags(blob_mem: u32, blob_flags: u32, blob_id: u64) -> u32 {
     let guest_flags = blob_flags & VIRTIO_GPU_BLOB_FLAG_MASK;
-    if blob_mem == VENUS_BLOB_MEM_HOST3D
-        && blob_id != 0
-        && (guest_flags & VENUS_BLOB_FLAG_MAPPABLE) == 0
-    {
+    if blob_mem == VENUS_BLOB_MEM_HOST3D && blob_id != 0 {
         guest_flags | VENUS_BLOB_FLAG_EXACT_RES_ID | VENUS_BLOB_FLAG_HOST_SHADOW
     } else {
         guest_flags | VENUS_BLOB_FLAG_EXACT_RES_ID
@@ -524,13 +642,29 @@ impl VenusBackend for DynVenusBackend {
             }
             return Err(if rc != 0 { rc } else { -12 });
         }
+        let needs_spilled_sync = blob.shm_offset == 0
+            && blob_mem == VENUS_BLOB_MEM_HOST3D
+            && blob_id != 0
+            && (blob_flags & VENUS_BLOB_FLAG_MAPPABLE) != 0;
+        let sync_shadow = if needs_spilled_sync && (blob.size as usize) <= (64 << 20) {
+            vec![0u8; blob.size as usize]
+        } else {
+            Vec::new()
+        };
         let mapping = VenusBlobMapping {
             host_ptr: blob.host_ptr as usize,
             size: blob.size as usize,
             map_info: 1, // VIRTIO_GPU_MAP_CACHE_CACHED
         };
-        self.blob_map
-            .insert(guest_res_id, OwnedVenusBlob { host_ctx_id, blob });
+        self.blob_map.insert(
+            guest_res_id,
+            OwnedVenusBlob {
+                host_ctx_id,
+                blob,
+                needs_spilled_sync,
+                sync_shadow,
+            },
+        );
         Ok(mapping)
     }
 
@@ -547,6 +681,57 @@ impl VenusBackend for DynVenusBackend {
         if cmd.len() > VENUS_MAX_INLINE_CS {
             return Err(-22);
         }
+        if let Some(blob_sync) = self.fns.blob_sync {
+            for owned in self.blob_map.values_mut() {
+                if owned.host_ctx_id == host_ctx_id && owned.needs_spilled_sync {
+                    let len = owned.blob.size as usize;
+                    if owned.sync_shadow.len() == len && !owned.blob.host_ptr.is_null() {
+                        let host_slice =
+                            unsafe { std::slice::from_raw_parts(owned.blob.host_ptr as *const u8, len) };
+                        let mut first_dirty: Option<usize> = None;
+                        let mut last_dirty = 0usize;
+                        let mut off = 0usize;
+                        while off < len {
+                            let end = (off + 4096).min(len);
+                            if host_slice[off..end] != owned.sync_shadow[off..end] {
+                                if first_dirty.is_none() {
+                                    first_dirty = Some(off);
+                                }
+                                last_dirty = end;
+                            }
+                            off = end;
+                        }
+                        if let Some(start) = first_dirty {
+                            let rc = unsafe {
+                                blob_sync(
+                                    self.client,
+                                    host_ctx_id,
+                                    &owned.blob,
+                                    VENUS_BLOB_SYNC_TO_DEVICE,
+                                    start as u64,
+                                    (last_dirty - start) as u64,
+                                )
+                            };
+                            if rc == 0 {
+                                owned.sync_shadow[start..last_dirty]
+                                    .copy_from_slice(&host_slice[start..last_dirty]);
+                            }
+                        }
+                    } else {
+                        let _ = unsafe {
+                            blob_sync(
+                                self.client,
+                                host_ctx_id,
+                                &owned.blob,
+                                VENUS_BLOB_SYNC_TO_DEVICE,
+                                0,
+                                owned.blob.size,
+                            )
+                        };
+                    }
+                }
+            }
+        }
         let mut fence_id = 0u64;
         let rc = unsafe {
             (self.fns.submit_cs)(
@@ -561,6 +746,32 @@ impl VenusBackend for DynVenusBackend {
                 &mut fence_id,
             )
         };
+        if rc == 0 && wait_reply && let Some(blob_sync) = self.fns.blob_sync {
+            for owned in self.blob_map.values_mut() {
+                if owned.host_ctx_id == host_ctx_id && owned.needs_spilled_sync {
+                    let sync_rc = unsafe {
+                        blob_sync(
+                            self.client,
+                            host_ctx_id,
+                            &owned.blob,
+                            VENUS_BLOB_SYNC_FROM_DEVICE,
+                            0,
+                            owned.blob.size,
+                        )
+                    };
+                    let len = owned.blob.size as usize;
+                    if sync_rc == 0
+                        && owned.sync_shadow.len() == len
+                        && !owned.blob.host_ptr.is_null()
+                    {
+                        let host_slice = unsafe {
+                            std::slice::from_raw_parts(owned.blob.host_ptr as *const u8, len)
+                        };
+                        owned.sync_shadow.copy_from_slice(host_slice);
+                    }
+                }
+            }
+        }
         if rc == 0 { Ok(()) } else { Err(rc) }
     }
 }
@@ -587,10 +798,10 @@ mod tests {
             venus_blob_create_flags(VENUS_BLOB_MEM_HOST3D, VENUS_BLOB_FLAG_MAPPABLE, 0),
             VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID
         );
-        // Mappable HOST3D device allocation (blob_id != 0): exact ID only, page-aligned in BAR4
+        // Mappable HOST3D device allocation (blob_id != 0): auto-spills via HOST_SHADOW
         assert_eq!(
             venus_blob_create_flags(VENUS_BLOB_MEM_HOST3D, VENUS_BLOB_FLAG_MAPPABLE, 57),
-            VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID
+            VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID | VENUS_BLOB_FLAG_HOST_SHADOW
         );
         // Non-mappable SHAREABLE HOST3D texture (blob_id != 0, flags=0x2): HOST_SHADOW
         assert_eq!(
