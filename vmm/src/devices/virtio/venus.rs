@@ -365,6 +365,7 @@ type FnSubmitCs = unsafe extern "C" fn(
     bool,
     *mut u64,
 ) -> c_int;
+type FnWaitFence = unsafe extern "C" fn(*mut c_void, u64, u32) -> c_int;
 
 struct VenusFns {
     dl: *mut c_void,
@@ -378,6 +379,7 @@ struct VenusFns {
     blob_sync: Option<FnBlobSync>,
     blob_export_scanout: Option<FnBlobExportScanout>,
     submit_cs: FnSubmitCs,
+    wait_fence: Option<FnWaitFence>,
 }
 
 impl Drop for VenusFns {
@@ -618,6 +620,7 @@ impl DynVenusBackend {
                     blob_sync: load(dl, c"venus_client_blob_sync").ok(),
                     blob_export_scanout: load(dl, c"venus_client_blob_export_scanout").ok(),
                     submit_cs: load(dl, c"venus_client_submit_cs")?,
+                    wait_fence: load(dl, c"venus_client_wait_fence").ok(),
                 };
                 Ok((connect, info, fns))
             })()
@@ -726,18 +729,36 @@ impl Drop for DynVenusBackend {
 /// Compute `venus_client_blob_create_with_id` flags for a guest VirtIO-GPU blob.
 /// Masks untrusted guest `blob_flags` to the VirtIO-GPU UAPI allowlist (`0x7`),
 /// always sets `VENUS_BLOB_FLAG_EXACT_RES_ID` so the guest's `res_id` matches
-/// `virglrenderer`'s handle, and adds `VENUS_BLOB_FLAG_HOST_SHADOW` for all
-/// `HOST3D` device allocations (`blob_id != 0`) so `libvenus_transport.so`
-/// auto-adjusts memory placement (keeping active BOs in BAR4 SHM while
-/// preserving headroom for Venus rings/shmems, and spilling larger or overflow
-/// BOs to host RAM).
+/// `virglrenderer`'s handle, and sets `VENUS_BLOB_FLAG_HOST_SHADOW` ONLY for
+/// non-mappable `HOST3D` device allocations (`blob_id != 0`, `MAPPABLE == 0`)
+/// so textures/render-targets consume zero BAR4 SHM. Mappable `HOST3D` BOs
+/// stay in coherent BAR4 (synced synchronously by `venus_guestd`) rather than
+/// silently spilling into an unsynced host-RAM shadow that renders garbage.
 pub fn venus_blob_create_flags(blob_mem: u32, blob_flags: u32, blob_id: u64) -> u32 {
     let guest_flags = blob_flags & VIRTIO_GPU_BLOB_FLAG_MASK;
-    if blob_mem == VENUS_BLOB_MEM_HOST3D && blob_id != 0 {
+    if blob_mem == VENUS_BLOB_MEM_HOST3D
+        && blob_id != 0
+        && (guest_flags & VENUS_BLOB_FLAG_MAPPABLE) == 0
+    {
         guest_flags | VENUS_BLOB_FLAG_EXACT_RES_ID | VENUS_BLOB_FLAG_HOST_SHADOW
     } else {
         guest_flags | VENUS_BLOB_FLAG_EXACT_RES_ID
     }
+}
+
+/// Returns `true` when a newly created Venus blob needs a control-socket fence
+/// barrier before returning `VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB` to the guest.
+///
+/// Guest shmem blobs (`blob_id == 0`: ring, reply, and command streams) are
+/// imported into `virglrenderer` and attached via `virgl_renderer_ctx_attach_resource`,
+/// which sends `RENDER_CONTEXT_OP_IMPORT_RESOURCE` asynchronously over the Unix
+/// socket to `virgl_render_server`'s main thread. Without a fence barrier on the
+/// same control socket, the guest can write `vkSetReplyCommandStreamMESA(res_id)`
+/// directly into the already-spinning ring shmem before `virgl_render_server`
+/// inserts `res_id` into its resource table, causing
+/// `vkr: failed to set reply stream: invalid res_id N` and aborting the client.
+pub fn venus_blob_needs_attach_barrier(blob_id: u64) -> bool {
+    blob_id == 0
 }
 
 impl VenusBackend for DynVenusBackend {
@@ -869,6 +890,32 @@ impl VenusBackend for DynVenusBackend {
                     cached_token: 0,
                 },
             );
+        }
+        if venus_blob_needs_attach_barrier(blob_id)
+            && let Some(wait_fence) = self.fns.wait_fence
+        {
+            let mut barrier_fence = 0u64;
+            let submit_rc = unsafe {
+                (self.fns.submit_cs)(
+                    self.client,
+                    host_ctx_id,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    0,
+                    true,
+                    &mut barrier_fence,
+                )
+            };
+            if submit_rc == 0 && barrier_fence != 0 {
+                let wait_rc = unsafe { wait_fence(self.client, barrier_fence, 2000) };
+                if wait_rc != 0 {
+                    log::debug!(
+                        "VirtIO-GPU Venus: shmem attach barrier wait_fence({barrier_fence}) returned {wait_rc} for ctx={guest_ctx_id} res={guest_res_id}"
+                    );
+                }
+            }
         }
         Ok(mapping)
     }
@@ -1005,16 +1052,28 @@ mod tests {
     }
 
     #[test]
+    fn test_venus_blob_needs_attach_barrier_only_for_guest_shmem() {
+        // Guest shmem blobs (blob_id == 0: ring, reply, CS) are imported via
+        // virgl_renderer_ctx_attach_resource asynchronously and need a fence
+        // barrier before returning RESOURCE_CREATE_BLOB to the guest.
+        assert!(venus_blob_needs_attach_barrier(0));
+        // Device-allocated HOST3D blobs (blob_id != 0) use synchronous export_blob.
+        assert!(!venus_blob_needs_attach_barrier(1));
+        assert!(!venus_blob_needs_attach_barrier(57));
+    }
+
+    #[test]
     fn test_venus_blob_create_flags_routes_non_mappable_host3d_to_host_shadow() {
         // Ring / reply shmem (blob_id == 0, mappable): exact ID only, stays in BAR4 SHM
         assert_eq!(
             venus_blob_create_flags(VENUS_BLOB_MEM_HOST3D, VENUS_BLOB_FLAG_MAPPABLE, 0),
             VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID
         );
-        // Mappable HOST3D device allocation (blob_id != 0): auto-spills via HOST_SHADOW
+        // Mappable HOST3D device allocation (blob_id != 0, MAPPABLE): stays in coherent BAR4
+        // (never silently spills into an unsynced HOST_SHADOW that renders garbage)
         assert_eq!(
             venus_blob_create_flags(VENUS_BLOB_MEM_HOST3D, VENUS_BLOB_FLAG_MAPPABLE, 57),
-            VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID | VENUS_BLOB_FLAG_HOST_SHADOW
+            VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID
         );
         // Non-mappable SHAREABLE HOST3D texture (blob_id != 0, flags=0x2): HOST_SHADOW
         assert_eq!(
