@@ -8,8 +8,14 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::system::backend::HypervisorBackend;
 
@@ -33,6 +39,9 @@ pub const VENUS_CTX_FLAG_VIRGL_VENUS: u32 = 1 << 0;
 /// `VENUS_BLOB_SYNC_TO_DEVICE` / `FROM_DEVICE` directions for spilled HOST3D blobs.
 const VENUS_BLOB_SYNC_TO_DEVICE: u32 = 1;
 const VENUS_BLOB_SYNC_FROM_DEVICE: u32 = 2;
+const VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID: u32 = 1 << 31;
+const VENUS_BLOB_EXPORT_DELEGATE_PID_MASK: u32 = 0x7FFF_FFFF;
+pub const DEFAULT_VENUS_SCANOUT_SOCK: &str = "/tmp/rsl-venus-scanout.sock";
 
 /// VirtIO-GPU PCI host-visible shared memory BAR2 default GPA & size (512 MiB, 64-bit aligned).
 /// Placed in 64-bit high-MMIO at `0x4_0000_0000..0x4_2000_0000` (16 GiB) well above
@@ -317,8 +326,34 @@ type FnBlobCreate =
 type FnBlobCreateWithId =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u64, u64, *mut VenusBlob) -> c_int;
 type FnBlobDestroy = unsafe extern "C" fn(*mut c_void, u32, *mut VenusBlob) -> c_int;
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VenusCmdBlobExportScanout {
+    resource_id: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    drm_format: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VenusRspBlobExportScanout {
+    resource_id: u32,
+    scanout_token: u32,
+    fd_type: u32,
+    reserved: u32,
+}
+
 type FnBlobSync =
     unsafe extern "C" fn(*mut c_void, u32, *const VenusBlob, u32, u64, u64) -> c_int;
+type FnBlobExportScanout = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const VenusCmdBlobExportScanout,
+    *mut VenusRspBlobExportScanout,
+) -> c_int;
 type FnSubmitCs = unsafe extern "C" fn(
     *mut c_void,
     u32,
@@ -341,6 +376,7 @@ struct VenusFns {
     blob_create_with_id: Option<FnBlobCreateWithId>,
     blob_destroy: FnBlobDestroy,
     blob_sync: Option<FnBlobSync>,
+    blob_export_scanout: Option<FnBlobExportScanout>,
     submit_cs: FnSubmitCs,
 }
 
@@ -366,6 +402,154 @@ struct OwnedVenusBlob {
     sync_shadow: Vec<u8>,
 }
 
+struct ScanoutBlobEntry {
+    host_ctx_id: u32,
+    host_res_id: u32,
+    cached_key: Option<(u32, u32, u32, u32, u32)>,
+    cached_token: u32,
+}
+
+struct ScanoutBridgeState {
+    client: *mut c_void,
+    export_fn: Option<FnBlobExportScanout>,
+    blobs: HashMap<u32, ScanoutBlobEntry>,
+}
+
+// SAFETY: `client` is guarded by `ScanoutBridgeState`'s Mutex and cleared before `disconnect`.
+unsafe impl Send for ScanoutBridgeState {}
+
+struct ScanoutBridge {
+    stop: AtomicBool,
+    sock_path: PathBuf,
+    state: Mutex<ScanoutBridgeState>,
+}
+
+impl ScanoutBridge {
+    fn start(client: *mut c_void, export_fn: Option<FnBlobExportScanout>) -> Arc<Self> {
+        let sock_path = std::env::var("RENKU_RSL_SCANOUT_SOCK")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_VENUS_SCANOUT_SOCK));
+        let bridge = Arc::new(Self {
+            stop: AtomicBool::new(false),
+            sock_path: sock_path.clone(),
+            state: Mutex::new(ScanoutBridgeState {
+                client,
+                export_fn,
+                blobs: HashMap::new(),
+            }),
+        });
+        if export_fn.is_some() {
+            let b = Arc::clone(&bridge);
+            let _ = std::thread::Builder::new()
+                .name("vmm-venus-scanout".into())
+                .spawn(move || b.serve_loop());
+        }
+        bridge
+    }
+
+    fn serve_loop(&self) {
+        let _ = std::fs::remove_file(&self.sock_path);
+        let Ok(listener) = UnixListener::bind(&self.sock_path) else {
+            log::warn!(
+                "VirtIO-GPU Venus: failed to bind scanout bridge at {}",
+                self.sock_path.display()
+            );
+            return;
+        };
+        let _ = std::fs::set_permissions(&self.sock_path, std::fs::Permissions::from_mode(0o600));
+        let _ = listener.set_nonblocking(true);
+        while !self.stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let mut req = [0u8; 24];
+                    while !self.stop.load(Ordering::Acquire) && stream.read_exact(&mut req).is_ok() {
+                        let guest_res_id = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+                        let width = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+                        let height = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
+                        let stride = u32::from_le_bytes([req[12], req[13], req[14], req[15]]);
+                        let drm_format = u32::from_le_bytes([req[16], req[17], req[18], req[19]]);
+                        let delegate_pid = u32::from_le_bytes([req[20], req[21], req[22], req[23]]);
+                        let (rc, tok) = self.export_scanout(
+                            guest_res_id,
+                            width,
+                            height,
+                            stride,
+                            drm_format,
+                            delegate_pid,
+                        );
+                        let mut rsp = [0u8; 8];
+                        rsp[0..4].copy_from_slice(&rc.to_le_bytes());
+                        rsp[4..8].copy_from_slice(&tok.to_le_bytes());
+                        if stream.write_all(&rsp).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = std::fs::remove_file(&self.sock_path);
+    }
+
+    fn export_scanout(
+        &self,
+        guest_res_id: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        drm_format: u32,
+        delegate_pid: u32,
+    ) -> (i32, u32) {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return (-5, 0),
+        };
+        let (client, Some(export_fn)) = (st.client, st.export_fn) else {
+            return (-19, 0);
+        };
+        if client.is_null() {
+            return (-19, 0);
+        }
+        let Some(entry) = st.blobs.get_mut(&guest_res_id) else {
+            return (-2, 0);
+        };
+        let key = (width, height, stride, drm_format, delegate_pid);
+        if entry.cached_token != 0 && entry.cached_key == Some(key) {
+            return (0, entry.cached_token);
+        }
+        let flags = if delegate_pid != 0 {
+            VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID | (delegate_pid & VENUS_BLOB_EXPORT_DELEGATE_PID_MASK)
+        } else {
+            0
+        };
+        let cmd = VenusCmdBlobExportScanout {
+            resource_id: entry.host_res_id,
+            width,
+            height,
+            stride,
+            drm_format,
+            flags,
+        };
+        let mut rsp = VenusRspBlobExportScanout::default();
+        let rc = unsafe { export_fn(client, entry.host_ctx_id, &cmd, &mut rsp) };
+        if rc == 0 && rsp.scanout_token != 0 {
+            entry.cached_key = Some(key);
+            entry.cached_token = rsp.scanout_token;
+            (0, rsp.scanout_token)
+        } else {
+            (if rc != 0 { rc } else { -5 }, 0)
+        }
+    }
+}
+
 /// Live `libvenus_transport.so` client driving `CAPSET_VENUS` for VirtIO-GPU.
 pub struct DynVenusBackend {
     fns: VenusFns,
@@ -376,6 +560,7 @@ pub struct DynVenusBackend {
     ctx_map: HashMap<u32, u32>,
     /// Maps guest VirtIO-GPU `resource_id` -> owned host `VenusBlob`.
     blob_map: HashMap<u32, OwnedVenusBlob>,
+    scanout_bridge: Arc<ScanoutBridge>,
 }
 
 // SAFETY: `DynVenusBackend` is owned exclusively by the VirtIO-GPU worker thread.
@@ -431,6 +616,7 @@ impl DynVenusBackend {
                     blob_create_with_id: load(dl, c"venus_client_blob_create_with_id").ok(),
                     blob_destroy: load(dl, c"venus_client_blob_destroy")?,
                     blob_sync: load(dl, c"venus_client_blob_sync").ok(),
+                    blob_export_scanout: load(dl, c"venus_client_blob_export_scanout").ok(),
                     submit_cs: load(dl, c"venus_client_submit_cs")?,
                 };
                 Ok((connect, info, fns))
@@ -502,6 +688,7 @@ impl DynVenusBackend {
             capset.capset_version,
             capset_data.len()
         );
+        let scanout_bridge = ScanoutBridge::start(client, fns.blob_export_scanout);
         Ok(Box::new(Self {
             fns,
             client,
@@ -509,12 +696,18 @@ impl DynVenusBackend {
             capset_data,
             ctx_map: HashMap::new(),
             blob_map: HashMap::new(),
+            scanout_bridge,
         }))
     }
 }
 
 impl Drop for DynVenusBackend {
     fn drop(&mut self) {
+        self.scanout_bridge.stop.store(true, Ordering::Release);
+        if let Ok(mut st) = self.scanout_bridge.state.lock() {
+            st.client = ptr::null_mut();
+            st.blobs.clear();
+        }
         let blobs: Vec<OwnedVenusBlob> = self.blob_map.drain().map(|(_, b)| b).collect();
         for mut b in blobs {
             unsafe { (self.fns.blob_destroy)(self.client, b.host_ctx_id, &mut b.blob) };
@@ -656,6 +849,7 @@ impl VenusBackend for DynVenusBackend {
             size: blob.size as usize,
             map_info: 1, // VIRTIO_GPU_MAP_CACHE_CACHED
         };
+        let host_res_id = blob.resource_id;
         self.blob_map.insert(
             guest_res_id,
             OwnedVenusBlob {
@@ -665,10 +859,24 @@ impl VenusBackend for DynVenusBackend {
                 sync_shadow,
             },
         );
+        if let Ok(mut st) = self.scanout_bridge.state.lock() {
+            st.blobs.insert(
+                guest_res_id,
+                ScanoutBlobEntry {
+                    host_ctx_id,
+                    host_res_id,
+                    cached_key: None,
+                    cached_token: 0,
+                },
+            );
+        }
         Ok(mapping)
     }
 
     fn blob_destroy(&mut self, guest_res_id: u32) {
+        if let Ok(mut st) = self.scanout_bridge.state.lock() {
+            st.blobs.remove(&guest_res_id);
+        }
         if let Some(mut owned) = self.blob_map.remove(&guest_res_id) {
             unsafe { (self.fns.blob_destroy)(self.client, owned.host_ctx_id, &mut owned.blob) };
         }
@@ -822,5 +1030,103 @@ mod tests {
             ),
             VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_EXACT_RES_ID
         );
+    }
+
+    #[test]
+    fn test_scanout_bridge_export_cache_and_invalidation() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+
+        static EXPORT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+        unsafe extern "C" fn fake_export(
+            _client: *mut c_void,
+            _ctx_id: u32,
+            cmd: *const VenusCmdBlobExportScanout,
+            out_rsp: *mut VenusRspBlobExportScanout,
+        ) -> c_int {
+            EXPORT_CALLS.fetch_add(1, Ordering::SeqCst);
+            let cmd = unsafe { &*cmd };
+            LAST_FLAGS.store(cmd.flags, Ordering::SeqCst);
+            unsafe {
+                (*out_rsp).scanout_token = 0x5000 + cmd.resource_id;
+            }
+            0
+        }
+
+        let sock = std::env::temp_dir().join(format!(
+            "rsl-venus-scanout-test-{}-{}.sock",
+            std::process::id(),
+            std::time::Instant::now().elapsed().as_nanos()
+        ));
+        let bridge = Arc::new(ScanoutBridge {
+            sock_path: sock.clone(),
+            stop: AtomicBool::new(false),
+            state: Mutex::new(ScanoutBridgeState {
+                client: 0x1234usize as *mut c_void,
+                export_fn: Some(fake_export),
+                blobs: HashMap::new(),
+            }),
+        });
+        let bg = Arc::clone(&bridge);
+        let handle = std::thread::spawn(move || bg.serve_loop());
+
+        let mut stream = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+
+        let mut rpc = |res_id: u32, pid: u32| -> (i32, u32) {
+            let mut req = [0u8; 24];
+            req[0..4].copy_from_slice(&res_id.to_le_bytes());
+            req[4..8].copy_from_slice(&1024u32.to_le_bytes());
+            req[8..12].copy_from_slice(&768u32.to_le_bytes());
+            req[12..16].copy_from_slice(&4096u32.to_le_bytes());
+            req[16..20].copy_from_slice(&0x34325258u32.to_le_bytes());
+            req[20..24].copy_from_slice(&pid.to_le_bytes());
+            stream.write_all(&req).unwrap();
+            let mut rsp = [0u8; 8];
+            stream.read_exact(&mut rsp).unwrap();
+            (
+                i32::from_le_bytes([rsp[0], rsp[1], rsp[2], rsp[3]]),
+                u32::from_le_bytes([rsp[4], rsp[5], rsp[6], rsp[7]]),
+            )
+        };
+
+        // 1) Unknown guest_res_id returns -2
+        assert_eq!(rpc(77, 4321), (-2, 0));
+
+        // 2) Register blob -> exports with DELEGATE_PID flag
+        bridge.state.lock().unwrap().blobs.insert(
+            77,
+            ScanoutBlobEntry {
+                host_ctx_id: 3,
+                host_res_id: 77,
+                cached_key: None,
+                cached_token: 0,
+            },
+        );
+        assert_eq!(rpc(77, 4321), (0, 0x5000 + 77));
+        assert_eq!(EXPORT_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            LAST_FLAGS.load(Ordering::SeqCst),
+            VENUS_BLOB_EXPORT_FLAG_DELEGATE_PID | 4321
+        );
+
+        // 3) Repeat call hits cache without calling export_fn again
+        assert_eq!(rpc(77, 4321), (0, 0x5000 + 77));
+        assert_eq!(EXPORT_CALLS.load(Ordering::SeqCst), 1);
+
+        // 4) Removing blob (blob_destroy) invalidates scanout
+        bridge.state.lock().unwrap().blobs.remove(&77);
+        assert_eq!(rpc(77, 4321), (-2, 0));
+
+        drop(stream);
+        bridge.stop.store(true, Ordering::Release);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock);
     }
 }
