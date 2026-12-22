@@ -1558,6 +1558,14 @@ name = "rsl-proto"
 version = "0.1.0"
 
 [[package]]
+name = "rsl-vaapi"
+version = "0.1.0"
+dependencies = [
+ "libc 0.2.182",
+ "rsl-proto",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
