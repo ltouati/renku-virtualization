@@ -402,10 +402,34 @@ pub const NVMM_X64_STATE_ALL: u64 = NVMM_X64_STATE_SEGS
 pub const NVMM_INTWIN_INT: u32 = 0x01;
 pub const NVMM_INTWIN_NMI: u32 = 0x02;
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct NvmmCapMd {
+    pub mach_conf_support: u64,
+    pub vcpu_conf_support: u64,
+    pub xcr0_mask: u64,
+    pub mxcsr_mask: u32,
+    pub conf_cpuid_maxops: u32,
+    pub rsvd: [u64; 6],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct NvmmCapability {
+    pub version: u32,
+    pub state_size: u32,
+    pub comm_size: u32,
+    pub max_machines: u32,
+    pub max_vcpus: u32,
+    pub max_ram: u64,
+    pub arch: NvmmCapMd,
+}
+
 #[cfg(any(target_os = "netbsd", target_os = "haiku"))]
 #[link(name = "nvmm")]
 unsafe extern "C" {
     pub fn nvmm_init() -> c_int;
+    pub fn nvmm_capability(cap: *mut NvmmCapability) -> c_int;
     pub fn nvmm_machine_create(mach: *mut NvmmMachine) -> c_int;
     pub fn nvmm_machine_destroy(mach: *mut NvmmMachine) -> c_int;
 
@@ -465,6 +489,11 @@ unsafe extern "C" {
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
 #[must_use]
 pub unsafe fn nvmm_init() -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+#[must_use]
+pub unsafe fn nvmm_capability(_cap: *mut NvmmCapability) -> c_int {
     -1
 }
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
@@ -630,5 +659,11 @@ mod tests {
         assert_eq!(size_of::<NvmmX64State>(), 1008);
         assert_eq!(align_of::<NvmmX64State>(), 16);
         assert_eq!(offset_of!(NvmmX64State, fpu), 496);
+
+        assert_eq!(size_of::<NvmmCapMd>(), 80);
+        assert_eq!(offset_of!(NvmmCapMd, xcr0_mask), 16);
+        assert_eq!(size_of::<NvmmCapability>(), 112);
+        assert_eq!(offset_of!(NvmmCapability, max_ram), 24);
+        assert_eq!(offset_of!(NvmmCapability, arch), 32);
     }
 }

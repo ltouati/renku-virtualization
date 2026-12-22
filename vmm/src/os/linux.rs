@@ -3525,6 +3525,66 @@ mod tests {
     }
 
     #[test]
+    fn test_configure_vcpu_cpuid_masks_avx_when_hypervisor_lacks_xcr0_avx() {
+        use crate::system::backend::{MockBackend, NvmmCpuidEntry, NvmmMachineHandle};
+        use std::sync::atomic::Ordering;
+
+        let backend = Arc::new(MockBackend::new());
+        // Simulate an Intel VMX kernel whose xcr0_mask only supports x87+SSE (0x3, no AVX 0x4).
+        backend.xcr0_mask.store(0x3, Ordering::Relaxed);
+        {
+            let mut entries = backend.host_cpuids.lock().unwrap();
+            entries.push(NvmmCpuidEntry {
+                leaf: 0x1,
+                sub_leaf: None,
+                eax: 0x0003_06C3,
+                ebx: 0,
+                ecx: (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29), // FMA|XSAVE|OSXSAVE|AVX|F16C
+                edx: 1 << 9,
+            });
+            entries.push(NvmmCpuidEntry {
+                leaf: 0x7,
+                sub_leaf: None,
+                eax: 0,
+                ebx: (1 << 3) | (1 << 5) | (1 << 8), // BMI1 | AVX2 | BMI2
+                ecx: 0,
+                edx: 0,
+            });
+        }
+
+        let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, backend.clone());
+        let mut vcpu = machine.create_vcpu(0).expect("create vcpu");
+        super::configure_vcpu_cpuid(&mut vcpu, 0, 4, 2300).expect("configure_vcpu_cpuid");
+
+        let del_log = backend.cpuid_del_log.lock().unwrap();
+        let find_del = |leaf: u32| {
+            del_log
+                .iter()
+                .rev()
+                .find(|(l, ..)| *l == leaf)
+                .copied()
+                .unwrap_or_else(|| panic!("missing del leaf {leaf:#x}"))
+        };
+
+        let del1 = find_del(0x1);
+        let avx_ecx_bits: u32 = (1 << 12) | (1 << 28) | (1 << 29);
+        assert_eq!(
+            del1.3 & avx_ecx_bits,
+            avx_ecx_bits,
+            "FMA/AVX/F16C must be explicitly masked when hypervisor xcr0_mask lacks XCR0_AVX"
+        );
+        // XSAVE (bit 26) and OSXSAVE (bit 27) remain kernel passthrough since xcr0_mask != 0.
+        assert_eq!(del1.3 & ((1 << 26) | (1 << 27)), 0);
+
+        let del7 = find_del(0x7);
+        assert_ne!(
+            del7.2 & (1 << 5),
+            0,
+            "AVX2 must be explicitly masked when hypervisor xcr0_mask lacks XCR0_AVX"
+        );
+    }
+
+    #[test]
     fn test_shutdown_guard_joins_helpers_and_releases_pic_arcs() {
         use crate::system::backend::{MockBackend, NvmmMachineHandle};
 

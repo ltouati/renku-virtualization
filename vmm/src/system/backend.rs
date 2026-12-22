@@ -175,6 +175,10 @@ pub trait HypervisorBackend: Send + Sync {
     /// Get Host CPUID entries supported/available.
     fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>>;
 
+    /// Return the hypervisor's supported guest XCR0 bitmask (e.g., `0x7` for x87+SSE+AVX,
+    /// `0x3` for x87+SSE only, or `0` if XSAVE is unavailable).
+    fn xcr0_mask(&self) -> u64;
+
     /// Request an exit when the VCPU is ready for interrupts (IF=1).
     /// # Safety
     /// Dereferences raw pointers.
@@ -813,6 +817,17 @@ impl HypervisorBackend for NvmmBackend {
         Ok(entries)
     }
 
+    fn xcr0_mask(&self) -> u64 {
+        let mut cap = crate::system::nvmm::sys::NvmmCapability::default();
+        let rc = unsafe { crate::system::nvmm::sys::nvmm_capability(&raw mut cap) };
+        if rc == 0 {
+            cap.arch.xcr0_mask
+        } else {
+            log::warn!("nvmm_capability() failed (rc={rc}); assuming xcr0_mask=0");
+            0
+        }
+    }
+
     unsafe fn request_interrupt_window(
         &self,
         mach: &Self::MachineHandle,
@@ -970,6 +985,9 @@ pub struct MockBackend {
     pub host_cpuids: std::sync::Mutex<Vec<NvmmCpuidEntry>>,
     /// Recorded `(leaf, set_eax, set_ebx, set_ecx, set_edx)` tuples from `configure_cpuid`.
     pub cpuid_config_log: std::sync::Mutex<Vec<CpuidConfigEntry>>,
+    /// Recorded `(leaf, del_eax, del_ebx, del_ecx, del_edx)` tuples from `configure_cpuid`.
+    pub cpuid_del_log: std::sync::Mutex<Vec<CpuidConfigEntry>>,
+    pub xcr0_mask: std::sync::atomic::AtomicU64,
     pub vlapic_writes: std::sync::Mutex<Vec<(u64, u64)>>,
 }
 
@@ -989,6 +1007,8 @@ impl MockBackend {
             gpa_map_log: std::sync::Mutex::new(Vec::new()),
             host_cpuids: std::sync::Mutex::new(Vec::new()),
             cpuid_config_log: std::sync::Mutex::new(Vec::new()),
+            cpuid_del_log: std::sync::Mutex::new(Vec::new()),
+            xcr0_mask: std::sync::atomic::AtomicU64::new(0x7),
             vlapic_writes: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1102,15 +1122,19 @@ impl HypervisorBackend for MockBackend {
         set_ebx: u32,
         set_ecx: u32,
         set_edx: u32,
-        _del_eax: u32,
-        _del_ebx: u32,
-        _del_ecx: u32,
-        _del_edx: u32,
+        del_eax: u32,
+        del_ebx: u32,
+        del_ecx: u32,
+        del_edx: u32,
     ) -> Result<()> {
         self.cpuid_config_log
             .lock()
             .expect("Poisoned cpuid_config_log lock")
             .push((leaf, set_eax, set_ebx, set_ecx, set_edx));
+        self.cpuid_del_log
+            .lock()
+            .expect("Poisoned cpuid_del_log lock")
+            .push((leaf, del_eax, del_ebx, del_ecx, del_edx));
         Ok(())
     }
     unsafe fn vcpu_inject(
@@ -1128,6 +1152,10 @@ impl HypervisorBackend for MockBackend {
             .lock()
             .expect("Poisoned host_cpuids lock")
             .clone())
+    }
+
+    fn xcr0_mask(&self) -> u64 {
+        self.xcr0_mask.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     unsafe fn request_interrupt_window(

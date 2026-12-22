@@ -111,6 +111,10 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             debug!("configure_from_host: Found {} entries", entries.len());
         }
 
+        let xcr0_mask = self.machine.backend.xcr0_mask();
+        const XCR0_AVX: u64 = 1 << 2;
+        let has_xcr0_avx = (xcr0_mask & XCR0_AVX) != 0;
+
         for mut entry in entries {
             // Workaround: NVMM doesn't support sub-leaf configuration.
             // Leaves requiring sub-leaves cause infinite loops if passed incorrectly.
@@ -164,19 +168,39 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             let set_edx = entry.edx;
             let del_edx = !entry.edx;
 
-            // Leave XSAVE/OSXSAVE/AVX/FMA/F16C (Leaf 0x1 ECX) and AVX2 (Leaf 0x7 EBX)
-            // as kernel passthrough (set=0, del=0) so NVMM dynamically reflects guest
-            // CR4.OSXSAVE and host xcr0_valid (preserving backward compatibility with
-            // kernels that do not expose AVX).
+            // Gate XSAVE/OSXSAVE/AVX/FMA/F16C (Leaf 0x1 ECX) and AVX2 (Leaf 0x7 EBX) on
+            // the hypervisor's reported `xcr0_mask` capability:
+            // - When `XCR0_AVX` is supported, leave them passthrough (`set=0, del=0`) so
+            //   NVMM dynamically reflects guest `CR4.OSXSAVE` and `xcr0_valid`.
+            // - When `XCR0_AVX` is NOT supported (e.g. Intel VMX kernels with `xcr0_mask=0x3`),
+            //   explicitly mask FMA/AVX/F16C/AVX2 (`del=1`) so guests never advertise AVX
+            //   to userspace when `XCR0[2]` is 0 (which causes SIGILL/`#UD` on `vxorpd`).
             if entry.leaf == 0x1 {
-                const XSAVE_AVX_ECX_BITS: u32 =
-                    (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
-                set_ecx &= !XSAVE_AVX_ECX_BITS;
-                del_ecx &= !XSAVE_AVX_ECX_BITS;
+                const XSAVE_ECX_BITS: u32 = (1 << 26) | (1 << 27);
+                const AVX_ECX_BITS: u32 = (1 << 12) | (1 << 28) | (1 << 29);
+                if xcr0_mask != 0 {
+                    set_ecx &= !XSAVE_ECX_BITS;
+                    del_ecx &= !XSAVE_ECX_BITS;
+                } else {
+                    set_ecx &= !XSAVE_ECX_BITS;
+                    del_ecx |= XSAVE_ECX_BITS;
+                }
+                if has_xcr0_avx {
+                    set_ecx &= !AVX_ECX_BITS;
+                    del_ecx &= !AVX_ECX_BITS;
+                } else {
+                    set_ecx &= !AVX_ECX_BITS;
+                    del_ecx |= AVX_ECX_BITS;
+                }
             } else if entry.leaf == 0x7 {
                 const AVX2_EBX_BIT: u32 = 1 << 5;
-                set_ebx &= !AVX2_EBX_BIT;
-                del_ebx &= !AVX2_EBX_BIT;
+                if has_xcr0_avx {
+                    set_ebx &= !AVX2_EBX_BIT;
+                    del_ebx &= !AVX2_EBX_BIT;
+                } else {
+                    set_ebx &= !AVX2_EBX_BIT;
+                    del_ebx |= AVX2_EBX_BIT;
+                }
             }
 
             self.configure_cpuid(
