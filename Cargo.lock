@@ -1543,6 +1543,9 @@ version = "0.1.0"
 dependencies = [
  "libc 1.0.0-alpha.3",
  "rsl-proto",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-rustcrypto",
 ]
 
 [[package]]
