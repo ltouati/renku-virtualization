@@ -2,7 +2,7 @@
 
 A fast, modern **Rust NVMM Virtual Machine Monitor** (`vmm` / `vmm-cli`) and **WSL2/WSLg-style Linux subsystem** (`rsl` — *Renku Subsystem for Linux*) built for **RenkuOS** (`x86_64`).
 
-Run full multi-core Linux CLI toolchains, Docker & Podman containers, 3D OpenGL/WebGL/Vulkan apps, and **native Wayland & X11 GUI applications (including Google Chrome)** side-by-side with native RenkuOS apps — with ~1-second cold boots, thin-provisioned QCOW2 disks, zero-copy IVSHMEM & Venus dmabuf framebuffers, hardware-accelerated VA-API video decode/encode (`H.264`, `HEVC`, `VP9`, `AV1`), VirtIO-GPU 3D (VirGL/Venus), full-duplex audio & microphone, FaceTime HD / V4L2 webcam & ScreenCast passthrough, SSH agent forwarding, bidirectional clipboard & drag-and-drop, `rsl --doctor` diagnostics, OCI image distro import, and a native RenkuOS Deskbar controller.
+Run full multi-core Linux CLI toolchains, Docker & Podman containers, 3D OpenGL/WebGL/Vulkan apps, and **native Wayland & X11 GUI applications (including Google Chrome)** side-by-side with native RenkuOS apps — with ~1-second cold boots, thin-provisioned QCOW2 disks, zero-copy IVSHMEM & Venus dmabuf framebuffers, hardware-accelerated VA-API video decode/encode (`H.264`, `HEVC`, `VP9`, `AV1`), VirtIO-GPU 3D (VirGL/Venus), full-duplex audio & microphone, FaceTime HD / V4L2 webcam & ScreenCast passthrough, SSH agent forwarding, bidirectional clipboard, primary selection & drag-and-drop, native desktop notifications, custom Wayland cursors, window activation & dark/light theme sync, `rsl --doctor` diagnostics, OCI image distro import, and a native RenkuOS Deskbar controller.
 
 ---
 
@@ -38,7 +38,7 @@ Run full multi-core Linux CLI toolchains, Docker & Podman containers, 3D OpenGL/
 - **32 MiB IVSHMEM PCI BAR** (`1AF4:1110`, Slot 11) for zero-copy GUI framebuffer transfers.
 - **Lock-free VM-exit & VirtIO telemetry** (`--stats-out`) and a 3-tier benchmark/stress suite (`vmm-bench`).
 
-### Renku Subsystem for Linux (`rsl`, `rsld`, `rsl-agent`, `rsl-gui`)
+### Renku Subsystem for Linux (`rsl`, `rsld`, `rsl-agent`, `rsl-gui`, `rsl-vaapi`)
 - **Zero-friction WSL2 UX**: Lazy VM boot (**0.85s** with the slim **Linux 7.3.9** kernel), multiplexed interactive PTY & piped commands, non-root Linux user matching the host UID/GID, automatic `/boot` ↔ `/mnt/boot` CWD translation over **VirtIO-FS**, **automatic `/sbin/rsl-agent` self-update** on boot from the installed `.hpkg`, periodic background `fstrim` thin-QCOW2 disk compaction (`rsl --compact`), optional **WSL2-style `systemd`** in a child PID namespace (`/etc/rsl.conf` `systemd=true`), and idle ACPI S5 auto-shutdown.
 - **Modular VM Features & On-Demand Auto-Provisioning**:
   - Toggle `gui`, `audio`, `webcam`, `3d`, `docker`, `net`, `balloon`, and `share` per distribution from the **Deskbar Configuration Panel** or CLI (`rsl --features`, `rsl --enable <csv>`, `rsl --disable <csv>`).
@@ -52,15 +52,16 @@ Run full multi-core Linux CLI toolchains, Docker & Podman containers, 3D OpenGL/
   - **Automatic `localhost` port forwarding**: VM services listening on `0.0.0.0` / `::` (ports `>= 1024`) are also automatically forwarded onto RenkuOS `127.0.0.1:<port>` while keeping host privileged ports on `127.0.0.1` protected.
 - **First-boot auto-provisioning**: Automatically fetches the latest Ubuntu, Debian, Fedora, or Alpine base rootfs, formats a sparse 64 GiB QCOW2 disk, installs `/sbin/rsl-agent`, and resizes online.
 - **WSLg-style Wayland, X11, 3D & Hardware Video Bridge (`rsl-gui` + `rsl-agent` + `rsl-vaapi`)**:
-  - Pure-Rust in-guest Wayland compositor (`wl_shm`, `zwp_linux_dmabuf_v1` v4 for VirGL/Venus 3D, `wp_fractional_scale_manager_v1` for HiDPI, `xdg-shell`, `xdg_positioner` popups/context menus, subsurfaces) paired with a native RenkuOS `libbe.so` desktop bridge.
+  - Pure-Rust in-guest Wayland compositor (`wl_shm`, `zwp_linux_dmabuf_v1` v4 for VirGL/Venus 3D, `wp_viewporter`, `wp_fractional_scale_manager_v1` for HiDPI, `wp_cursor_shape_manager_v1` mapped to native RenkuOS `BCursor` shapes, `xdg_activation_v1` mapped to `BWindow::Activate`, `zwp_primary_selection_device_manager_v1` middle-click paste, `xdg-shell`, `xdg_positioner` popups/context menus, subsurfaces) paired with a native RenkuOS `libbe.so` desktop bridge.
   - **Rootless Xwayland window mapping**: Authenticated `-wm <fd>` X11 Composite redirector maps legacy X11 apps (`glxgears`, `xterm`, Java/Tk, older games) directly into native RenkuOS windows with VirGL 3D acceleration.
   - **3D OpenGL / WebGL / Vulkan acceleration & zero-readback dmabuf underlay**: Mesa `virgl`/`zink` + Venus Vulkan wired end-to-end across GBM, Wayland (`zwp_linux_dmabuf_v1`), and Xwayland Glamor/DRI3, with default-on GPU-guarded zero-readback Venus underlay presentation (`RENKU_RSL_DMABUF=0` opt-out).
   - **Hardware Video Decode/Encode (`rsl-vaapi` / `rsl_drv_video.so`)**: Custom Rust VA-API driver (`LIBVA_DRIVER_NAME=rsl`) bridging Chrome, Firefox, mpv, FFmpeg, and GStreamer over `AF_VSOCK:20005` into host `renku-venus` for **H.264 decode & encode**, **HEVC**, **VP9**, and **AV1** decode, with `virtio-gpu` `DRM_PRIME_2` dmabuf export, host-minted zero-readback scanout tokens (`VideoScanoutRegistry`), automatic guest deployment & `libva` provisioning, and graceful software fallback when no host HW codec is present.
   - Zero-copy IVSHMEM framebuffer + `FrameAck` pacing (**240+ FPS @ 720p**, **210+ FPS @ 900p** on bare-metal Intel VMX).
-  - **Bidirectional clipboard sharing** (`BClipboard` ↔ `wl_data_device`), **RenkuOS Tracker file drag-and-drop** (`B_SIMPLE_DATA` → `text/uri-list`), and **live keyboard layout sync** (`get_key_map()` → XKB, including AZERTY/dead keys).
-- **Audio, Microphone, Webcam, ScreenCast & Developer Interop (over `VirtIO-Vsock`)**:
+  - **Bidirectional clipboard & primary selection** (`BClipboard` ↔ `wl_data_device` + `zwp_primary_selection_device_manager_v1`), **RenkuOS Tracker file drag-and-drop** (`B_SIMPLE_DATA` → `text/uri-list`), **live keyboard layout sync** (`get_key_map()` → XKB, including AZERTY/dead keys), and **automatic dark/light theme sync** (RenkuOS `ui_color(B_PANEL_BACKGROUND_COLOR)` → `org.freedesktop.portal.Settings` `color-scheme` + `$XDG_RUNTIME_DIR/rsl-theme-scheme`).
+- **Audio, Microphone, Webcam, ScreenCast, Notifications & Developer Interop (over `VirtIO-Vsock`)**:
   - **Full-duplex audio & microphone**: `VirtIO-Snd` + RenkuOS Media Kit (`BSoundPlayer` / `BMediaRecorder`) with full-duplex ALSA `asym` (`dmix` + `dsnoop`) and PulseAudio source/sink for Chrome, video calls, and Linux apps.
   - **On-demand webcam & ScreenCast passthrough**: Captures host cameras (e.g. FaceTime HD) via RenkuOS `BMediaRecorder` over vsock (`:20003`) into guest `/dev/video0` (`v4l2loopback`, `exclusive_caps=1`, camera LED stays off when idle), plus opt-in `org.freedesktop.portal.ScreenCast` + PipeWire screen sharing over vsock (`:20006`) for Chrome/WebRTC.
+  - **Native desktop notifications**: Rate-limited `org.freedesktop.Notifications` D-Bus service and `rsl-notify` CLI shim forwarding Linux app notifications over vsock (`:20001`) to native RenkuOS `/boot/system/bin/notify` (`BNotification`) alerts.
   - **SSH agent forwarding**: Bridges host `SSH_AUTH_SOCK` over vsock (`:20004`) into `/run/rsl-ssh-agent.sock` (`0600`) and auto-exports `SSH_AUTH_SOCK` in Linux sessions so `git` and `ssh` work without copying private keys into the VM.
   - `renku-open` / `xdg-open` opens URLs and `/mnt/boot/...` files natively in RenkuOS `/bin/open`.
   - `renku-run` executes RenkuOS host binaries from inside Linux shells with automatic `/mnt/boot` → `/boot` path translation.
@@ -109,7 +110,7 @@ flowchart LR
     RSLD --> VMM
     RSLD <-->|"127.17.0.x -> Vsock :20003 TCP / :20004 SSH Agent"| AGENT
     VMM <-->|"VirtIO-Vsock (CID=3) + VirtIO-GPU 3D (VirGL)"| AGENT
-    GUI <-->|"Vsock :20000 + 32 MiB IVSHMEM + :20002 Audio + :20003 Webcam"| AGENT
+    GUI <-->|"Vsock :20000 GUI + IVSHMEM + :20002 Audio + :20003 Cam + :20005 VA-API + :20006 ScreenCast"| AGENT
     VMM <-->|"VirtIO-9P / VirtIO-FS"| SHARE
     VMM <-->|"Async VirtIO-Blk (QCOW2)"| DISK
     VMM --- BFS
@@ -128,7 +129,7 @@ flowchart LR
 | [`linux-loader`](linux-loader/) | Linux ELF / bzImage kernel loader and boot parameter builder |
 | [`vmm-bench`](vmm-bench/) | Performance and stress benchmark suite |
 | [`rsl-proto`](rsl-proto/) | Framed binary protocol shared by `rsld`, `rsl`, `rsl-agent`, and `rsl-gui` |
-| [`rsl-agent`](rsl-agent/) | Static Linux musl guest init, session multiplexer, port watcher, interop shims, ScreenCast portal, and Wayland compositor |
+| [`rsl-agent`](rsl-agent/) | Static Linux musl guest init, session multiplexer, port watcher, interop shims (`renku-open`, `renku-run`, `rsl-clip`, `rsl-notify`), D-Bus portals (`ScreenCast`, `Settings`, `Notifications`), and Wayland compositor |
 | [`rsl-vaapi`](rsl-vaapi/) | Linux VA-API driver (`rsl_drv_video.so`) bridging H.264/HEVC/VP9/AV1 decode & H.264 encode to host `renku-venus` over `AF_VSOCK:20005` |
 | [`rsl-gui`](rsl-gui/) | Native RenkuOS GUI renderer, Venus zero-readback overlay & video codec bridge, HVIF icon resources, `rsl-tray` Deskbar replicant, audio/webcam bridges, and VM Config Popup |
 | [`rsl`](rsl/) | `rsld` background daemon, `rsl` CLI, auto-provisioning engine, multi-distro registry, and Deskbar shortcut manager |
@@ -247,6 +248,8 @@ renku-open /mnt/boot/home/notes.txt
 renku-run uname -a
 printf "hello RenkuOS" | rsl-clip
 rsl-clip --get
+rsl-notify --app "RSL" "Build complete" "All tests passed"
+rsl-video-codec caps
 ```
 
 ### 6. Build an Installable `.hpkg` Package
@@ -291,15 +294,23 @@ cargo build --release --target x86_64-unknown-linux-musl --bin rsl-agent
 cargo build --release -p rsl-vaapi   # produces target/release/librsl_vaapi.so (staged as rsl_drv_video.so)
 ```
 
-### QEMU Nested-SVM End-to-End Suites
+### QEMU Nested-SVM & Testbed Suites
 ```bash
+# Unified QEMU E2E testbed runner
+python3 scripts/run_testbed.py
+
+# Individual QEMU & media/video testbeds
 python3 scripts/test_rsl_qemu.py
 python3 scripts/test_modern_virtio_qemu.py
 python3 scripts/test_phase4c_qemu.py
 python3 scripts/test_smp_qemu.py
 python3 scripts/test_gui_qemu.py
+python3 scripts/test_desktop_polish_qemu.py
+python3 scripts/test_video_codec_qemu.py
 python3 scripts/test_qcow2_provision_qemu.py
 python3 scripts/test_video_decode.py --use-rsl-vaapi --duration 5
+python3 scripts/test_meet_repro.py
+python3 scripts/stress_rsl_live.py
 ```
 
 ---
@@ -317,6 +328,7 @@ python3 scripts/test_video_decode.py --use-rsl-vaapi --duration 5
 - [x] Zero-config lazy `rsld` auto-spawn, RenkuOS `launch_daemon` user job, `.recipe`, and turnkey auto-versioned CI `.hpkg` GitHub Releases
 - [x] Hardware-accelerated VA-API video decode/encode (`rsl-vaapi`: H.264 dec/enc, HEVC, VP9, AV1) over `AF_VSOCK:20005` → `renku-venus`, `DRM_PRIME_2` dmabuf export, host-minted zero-readback video underlay (`VideoScanoutRegistry`), and default-on GPU-guarded Venus dmabuf presentation
 - [x] `rsl --doctor [--json]` self-diagnostics and `rsl --import-oci <name> <image>` SHA-256 verified OCI/Docker registry distro importer
+- [x] Native Desktop & Wayland Polish (`wp_cursor_shape_manager_v1` → `BCursor`, `xdg_activation_v1` → `BWindow::Activate`, `zwp_primary_selection_device_manager_v1`, `org.freedesktop.Notifications` + `rsl-notify` → RenkuOS notifications, `org.freedesktop.portal.Settings` dark/light theme sync, and `org.freedesktop.portal.ScreenCast` + PipeWire screen sharing)
 - [ ] Future: Hardware-accelerated host EGL/Vulkan backend for `virglrenderer` as RenkuOS adds native GPU 3D drivers
 
 ---
