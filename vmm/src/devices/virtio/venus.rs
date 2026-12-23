@@ -306,6 +306,10 @@ pub trait VenusBackend: Send {
         size: u64,
     ) -> Result<VenusBlobMapping, i32>;
     fn blob_destroy(&mut self, guest_res_id: u32);
+    fn blob_attach(&mut self, _guest_ctx_id: u32, _guest_res_id: u32) -> Result<(), i32> {
+        Ok(())
+    }
+    fn blob_detach(&mut self, _guest_ctx_id: u32, _guest_res_id: u32) {}
     fn submit_cs(&mut self, guest_ctx_id: u32, cmd: &[u8], wait_reply: bool) -> Result<(), i32>;
 }
 
@@ -326,6 +330,7 @@ type FnBlobCreate =
 type FnBlobCreateWithId =
     unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u64, u64, *mut VenusBlob) -> c_int;
 type FnBlobDestroy = unsafe extern "C" fn(*mut c_void, u32, *mut VenusBlob) -> c_int;
+type FnBlobAttachDetach = unsafe extern "C" fn(*mut c_void, u32, u32) -> c_int;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct VenusCmdBlobExportScanout {
@@ -376,6 +381,8 @@ struct VenusFns {
     blob_create: FnBlobCreate,
     blob_create_with_id: Option<FnBlobCreateWithId>,
     blob_destroy: FnBlobDestroy,
+    blob_attach: Option<FnBlobAttachDetach>,
+    blob_detach: Option<FnBlobAttachDetach>,
     blob_sync: Option<FnBlobSync>,
     blob_export_scanout: Option<FnBlobExportScanout>,
     submit_cs: FnSubmitCs,
@@ -617,6 +624,8 @@ impl DynVenusBackend {
                     blob_create: load(dl, c"venus_client_blob_create")?,
                     blob_create_with_id: load(dl, c"venus_client_blob_create_with_id").ok(),
                     blob_destroy: load(dl, c"venus_client_blob_destroy")?,
+                    blob_attach: load(dl, c"venus_client_blob_attach").ok(),
+                    blob_detach: load(dl, c"venus_client_blob_detach").ok(),
                     blob_sync: load(dl, c"venus_client_blob_sync").ok(),
                     blob_export_scanout: load(dl, c"venus_client_blob_export_scanout").ok(),
                     submit_cs: load(dl, c"venus_client_submit_cs")?,
@@ -811,8 +820,13 @@ impl VenusBackend for DynVenusBackend {
         blob_id: u64,
         size: u64,
     ) -> Result<VenusBlobMapping, i32> {
-        let Some(&host_ctx_id) = self.ctx_map.get(&guest_ctx_id) else {
-            return Err(-2);
+        let host_ctx_id = if guest_ctx_id == 0 {
+            0
+        } else {
+            let Some(&id) = self.ctx_map.get(&guest_ctx_id) else {
+                return Err(-2);
+            };
+            id
         };
         let mut blob = VenusBlob {
             resource_id: 0,
@@ -891,7 +905,8 @@ impl VenusBackend for DynVenusBackend {
                 },
             );
         }
-        if venus_blob_needs_attach_barrier(blob_id)
+        if host_ctx_id != 0
+            && venus_blob_needs_attach_barrier(blob_id)
             && let Some(wait_fence) = self.fns.wait_fence
         {
             let mut barrier_fence = 0u64;
@@ -929,9 +944,43 @@ impl VenusBackend for DynVenusBackend {
         }
     }
 
-    fn submit_cs(&mut self, guest_ctx_id: u32, cmd: &[u8], wait_reply: bool) -> Result<(), i32> {
+    fn blob_attach(&mut self, guest_ctx_id: u32, guest_res_id: u32) -> Result<(), i32> {
         let Some(&host_ctx_id) = self.ctx_map.get(&guest_ctx_id) else {
             return Err(-2);
+        };
+        let Some(owned) = self.blob_map.get(&guest_res_id) else {
+            return Err(-2);
+        };
+        if let Some(attach_fn) = self.fns.blob_attach {
+            let rc = unsafe { attach_fn(self.client, host_ctx_id, owned.blob.resource_id) };
+            if rc != 0 {
+                return Err(rc);
+            }
+        }
+        Ok(())
+    }
+
+    fn blob_detach(&mut self, guest_ctx_id: u32, guest_res_id: u32) {
+        let (Some(&host_ctx_id), Some(owned), Some(detach_fn)) = (
+            self.ctx_map.get(&guest_ctx_id),
+            self.blob_map.get(&guest_res_id),
+            self.fns.blob_detach,
+        ) else {
+            return;
+        };
+        unsafe {
+            let _ = detach_fn(self.client, host_ctx_id, owned.blob.resource_id);
+        }
+    }
+
+    fn submit_cs(&mut self, guest_ctx_id: u32, cmd: &[u8], wait_reply: bool) -> Result<(), i32> {
+        let host_ctx_id = if guest_ctx_id == 0 {
+            0
+        } else {
+            let Some(&id) = self.ctx_map.get(&guest_ctx_id) else {
+                return Err(-2);
+            };
+            id
         };
         if cmd.len() > VENUS_MAX_INLINE_CS {
             return Err(-22);

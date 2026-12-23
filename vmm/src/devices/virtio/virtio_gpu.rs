@@ -1292,7 +1292,8 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                if !state.venus_contexts.contains(&ctx_id) {
+                let is_ctx0_guest_blob = ctx_id == 0 && blob_mem == 1 && blob_id == 0;
+                if !is_ctx0_guest_blob && !state.venus_contexts.contains(&ctx_id) {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID,
                         flags,
@@ -1697,6 +1698,17 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE);
                 if state.venus_contexts.contains(&ctx_id) {
                     if state.blobs.contains_key(&res_id) {
+                        if let Some(vn) = venus.as_deref_mut()
+                            && vn.blob_attach(ctx_id, res_id).is_err()
+                        {
+                            return encode_ctrl_hdr(
+                                VIRTIO_GPU_RESP_ERR_UNSPEC,
+                                flags,
+                                fence_id,
+                                ctx_id,
+                            )
+                            .to_vec();
+                        }
                         return encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id)
                             .to_vec();
                     }
@@ -1746,6 +1758,9 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE);
                 if state.venus_contexts.contains(&ctx_id) {
                     if state.blobs.contains_key(&res_id) {
+                        if let Some(vn) = venus.as_deref_mut() {
+                            vn.blob_detach(ctx_id, res_id);
+                        }
                         return encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id)
                             .to_vec();
                     }
@@ -2944,7 +2959,7 @@ mod tests {
                 _blob_id: u64,
                 size: u64,
             ) -> Result<VenusBlobMapping, i32> {
-                if !self.ctxs.contains(&guest_ctx_id) {
+                if guest_ctx_id != 0 && !self.ctxs.contains(&guest_ctx_id) {
                     return Err(-2);
                 }
                 self.blobs.insert(guest_res_id);
@@ -3221,6 +3236,97 @@ mod tests {
         );
         assert_eq!(venus.destroyed_blobs, vec![10]);
 
+        // 7b. Context-less (ctx_id=0) VIRTGPU_BLOB_MEM_GUEST (blob_mem=1, blob_id=0)
+        // creation + CTX_ATTACH_RESOURCE / CTX_DETACH_RESOURCE on Venus ctx 7
+        let mut guest_blob = vec![0u8; CTRL_HDR_SIZE + 32];
+        guest_blob[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+            0,
+            70,
+            0,
+        ));
+        guest_blob[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&20u32.to_le_bytes());
+        guest_blob[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8].copy_from_slice(&1u32.to_le_bytes()); // MEM_GUEST
+        guest_blob[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 12].copy_from_slice(&3u32.to_le_bytes()); // MAPPABLE|SHAREABLE
+        guest_blob[CTRL_HDR_SIZE + 16..CTRL_HDR_SIZE + 24].copy_from_slice(&0u64.to_le_bytes()); // blob_id=0
+        guest_blob[CTRL_HDR_SIZE + 24..CTRL_HDR_SIZE + 32].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &guest_blob,
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+        let mut ctx_att = vec![0u8; CTRL_HDR_SIZE + 8];
+        ctx_att[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            0,
+            71,
+            7,
+        ));
+        ctx_att[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &ctx_att,
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+        let mut ctx_det = vec![0u8; CTRL_HDR_SIZE + 8];
+        ctx_det[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
+            0,
+            72,
+            7,
+        ));
+        ctx_det[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &ctx_det,
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+        let mut unref20 = vec![0u8; CTRL_HDR_SIZE + 8];
+        unref20[..CTRL_HDR_SIZE].copy_from_slice(&encode_ctrl_hdr(
+            VIRTIO_GPU_CMD_RESOURCE_UNREF,
+            0,
+            73,
+            0,
+        ));
+        unref20[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(
+            read_u32_le(
+                &VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                    &mut guard,
+                    &mem,
+                    &unref20,
+                    None,
+                    Some(&mut venus),
+                ),
+                0
+            ),
+            VIRTIO_GPU_RESP_OK_NODATA
+        );
+
         // 8. Map blob 11 then destroy Venus context 7 without unref -> auto-unmaps & destroys blob 11
         assert_eq!(
             read_u32_le(
@@ -3250,7 +3356,7 @@ mod tests {
             VIRTIO_GPU_RESP_OK_NODATA
         );
         assert_eq!(mapper.unmapped.lock().unwrap().len(), 2);
-        assert_eq!(venus.destroyed_blobs, vec![10, 11]);
+        assert_eq!(venus.destroyed_blobs, vec![10, 20, 11]);
     }
 
     #[test]
