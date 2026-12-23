@@ -2813,6 +2813,17 @@ fn handle_msr_exit<B: HypervisorBackend>(
                 })
             }
         }
+        // MTRR Cap (0xFE): 0 variable ranges, no fixed ranges, WC supported (bit 10)
+        0xFE => {
+            if is_write {
+                Ok(VmAction::SetRip(npc))
+            } else {
+                Ok(VmAction::WriteRdmsr {
+                    val: 0x400, // MTRR_CAP_WC
+                    next_rip: npc,
+                })
+            }
+        }
         // MTRR DefType (0x2FF) - must precede 0x200..=0x2FE stub range
         0x2FF => {
             if is_write {
@@ -3792,6 +3803,88 @@ mod tests {
         assert_eq!(
             forced_qcow2.effective_disk_format(std::path::Path::new("/disks/rootfs.img")),
             DiskFormat::Qcow2
+        );
+    }
+
+    #[test]
+    fn test_mtrr_cap_and_def_type_msrs() {
+        use crate::system::backend::{MockBackend, NvmmMachineHandle};
+
+        let backend = Arc::new(MockBackend::new());
+        let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, backend);
+        let mut vcpu = machine.create_vcpu(0).expect("create vcpu");
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).expect("guest mem");
+        let apic_base = Arc::new(Mutex::new(0xFEE0_0900u64));
+        let smp = Arc::new(SmpCoordinator::new(1));
+        let npc = 0x1002;
+
+        // RDMSR MSR_MTRRcap (0xFE) -> WC=1 (bit 10), VCNT=0, FIX=0
+        let cap_rd = super::handle_msr_exit(
+            &mut vcpu,
+            0,
+            0xFE,
+            false,
+            0,
+            npc,
+            4_000_000_000,
+            4000,
+            &guest_mem,
+            &apic_base,
+            &smp,
+        )
+        .expect("RDMSR 0xFE failed");
+        assert!(
+            matches!(
+                cap_rd,
+                VmAction::WriteRdmsr {
+                    val: 0x400,
+                    next_rip
+                } if next_rip == npc
+            ),
+            "expected WriteRdmsr(0x400) for MSR_MTRRcap, got {cap_rd:?}"
+        );
+
+        // WRMSR MSR_MTRRcap (0xFE) -> ignored, advances RIP
+        let cap_wr = super::handle_msr_exit(
+            &mut vcpu,
+            0,
+            0xFE,
+            true,
+            0xFFFF,
+            npc,
+            4_000_000_000,
+            4000,
+            &guest_mem,
+            &apic_base,
+            &smp,
+        )
+        .expect("WRMSR 0xFE failed");
+        assert!(matches!(cap_wr, VmAction::SetRip(rip) if rip == npc));
+
+        // RDMSR MSR_MTRRdefType (0x2FF) -> MTRR_ENABLE | WB (0x806)
+        let def_rd = super::handle_msr_exit(
+            &mut vcpu,
+            0,
+            0x2FF,
+            false,
+            0,
+            npc,
+            4_000_000_000,
+            4000,
+            &guest_mem,
+            &apic_base,
+            &smp,
+        )
+        .expect("RDMSR 0x2FF failed");
+        assert!(
+            matches!(
+                def_rd,
+                VmAction::WriteRdmsr {
+                    val: 0x806,
+                    next_rip
+                } if next_rip == npc
+            ),
+            "expected WriteRdmsr(0x806) for MSR_MTRRdefType, got {def_rd:?}"
         );
     }
 }
