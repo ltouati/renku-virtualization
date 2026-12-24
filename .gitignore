@@ -15,3 +15,5 @@ scripts/ssh_deploy.sh
 *.rc
 bzimage
 *.log
+__pycache__/
+*.pyc
