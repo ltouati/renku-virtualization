@@ -691,9 +691,9 @@ pub fn write_acpi_tables_with_extra(
         let next_addr = tbl_addr
             .checked_add(tbl_len as u64)
             .ok_or_else(|| anyhow::anyhow!("extra ACPI table #{idx} address overflow"))?;
-        if base_addr < 0x10_0000 && next_addr >= 0xF_FC00 {
+        if base_addr < 0x10_0000 && next_addr >= 0xF_C000 {
             anyhow::bail!(
-                "extra ACPI table #{idx} ({tbl_len} bytes at {tbl_addr:#x}) would overflow 0xE0000..0x100000 ACPI window"
+                "extra ACPI table #{idx} ({tbl_len} bytes at {tbl_addr:#x}) would overflow 0xE0000..0xFC000 ACPI window"
             );
         }
         mem.write_slice(&table[..tbl_len], GuestAddress(tbl_addr))?;
@@ -731,6 +731,13 @@ pub fn write_acpi_tables_with_extra(
 
     // 5. RSDP
     let rsdp_addr = current_addr;
+    if base_addr < 0x10_0000
+        && rsdp_addr.saturating_add(mem::size_of::<Rsdp>() as u64) > 0xF_C000
+    {
+        anyhow::bail!(
+            "ACPI XSDT/RSDP at {rsdp_addr:#x} would overflow 0xE0000..0xFC000 ACPI window"
+        );
+    }
     let mut rsdp = Rsdp {
         signature: *b"RSD PTR ",
         checksum: 0,
@@ -862,5 +869,16 @@ mod tests {
             .unwrap();
         assert_eq!(&read_back[0..4], b"VFCT");
         assert_eq!(read_back.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+    }
+
+    #[test]
+    fn test_extra_acpi_table_rejects_igd_opregion_overlap() {
+        let mut huge = vec![0u8; 0x1C000]; // 112 KiB: exceeds 0xE0000..0xFC000
+        let huge_len = huge.len() as u32;
+        huge[0..4].copy_from_slice(b"VFCT");
+        huge[4..8].copy_from_slice(&huge_len.to_le_bytes());
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 * 1024 * 1024)]).unwrap();
+        let err = write_acpi_tables_with_extra(&mem, 0xE0000, 1, &[&huge]).unwrap_err();
+        assert!(err.to_string().contains("0xE0000..0xFC000"));
     }
 }
