@@ -307,19 +307,19 @@ pub const PCI_IRQ_GPU: u8 = 10;
 //
 // PkgLength accounting (2-byte PkgLength when >= 64):
 //   Inner Package(4) : 1 (PkgLen=0x0B) + 1 (NumElem=4) + 5 (DWord) + 1 (0) + 1 (0) + 2 (Byte) = 11 (12 w/ op)
-//   Outer Package(11): 2 (PkgLen=135=0x87 -> [0x47, 0x08]) + 1 (NumElem=11) + 11*12 = 135 (136 w/ op)
-//   Name(_PRT, ...)  : 5 + 136 = 141 bytes
-//   Device(PCI0)     : 2 (PkgLen=171=0xAB -> [0x4B, 0x0A]) + 4 ("PCI0") + 24 + 141 = 171 (173 w/ ExtOp+DeviceOp)
-//   Scope(_SB)       : 2 (PkgLen=179=0xB3 -> [0x43, 0x0B]) + 4 ("_SB_") + 173 = 179 (180 w/ ScopeOp)
+//   Outer Package(12): 2 (PkgLen=147=0x93 -> [0x43, 0x09]) + 1 (NumElem=12) + 12*12 = 147 (148 w/ op)
+//   Name(_PRT, ...)  : 5 + 148 = 153 bytes
+//   Device(PCI0)     : 2 (PkgLen=183=0xB7 -> [0x47, 0x0B]) + 4 ("PCI0") + 24 + 153 = 183 (185 w/ ExtOp+DeviceOp)
+//   Scope(_SB)       : 2 (PkgLen=191=0xBF -> [0x4F, 0x0B]) + 4 ("_SB_") + 185 = 191 (192 w/ ScopeOp)
 #[rustfmt::skip]
 const PCI0_AML: &[u8] = &[
     // Scope(_SB)
-    0x10, 0x43, 0x0B,                         // ScopeOp, PkgLength=179 (0xB3)
+    0x10, 0x4F, 0x0B,                         // ScopeOp, PkgLength=191 (0xBF)
     0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(PCI0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x4B, 0x0A,                           // PkgLength=171 (0xAB)
+        0x47, 0x0B,                           // PkgLength=183 (0xB7)
         0x50, 0x43, 0x49, 0x30,               // "PCI0"
 
             // Name(_HID, EisaId("PNP0A03"))
@@ -334,9 +334,11 @@ const PCI0_AML: &[u8] = &[
             0x08, 0x5F, 0x42, 0x42, 0x4E,
             0x0A, 0x00,
 
-            // Name(_PRT, Package(11) { ... })
+            // Name(_PRT, Package(12) { ... })
             0x08, 0x5F, 0x50, 0x52, 0x54,
-            0x12, 0x47, 0x08, 0x0B,           // PackageOp, PkgLength=135 (0x87), NumElements=11
+            0x12, 0x43, 0x09, 0x0C,           // PackageOp, PkgLength=147 (0x93), NumElements=12
+                // Slot 1, INTA -> GSI 11 (e.g. Reverse-Venus PCI device)
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, 1, 0x00, 0x00, 0x00, 0x0A, 11,
                 // Slot 2, INTA -> GSI 5
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_CONSOLE, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_CONSOLE,
                 // Slot 3, INTA -> GSI 11
