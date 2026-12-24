@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
-use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
+use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VRING_DESC_F_WRITE};
 use virtio_device::{VirtioConfig, VirtioDeviceActions, VirtioDeviceType, VirtioMmioDevice};
 use virtio_queue::{DescriptorChain, Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
@@ -503,7 +503,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                 .map_err(|e| anyhow::anyhow!("Failed to create gpu cursorq: {e:?}"))?,
         ];
 
-        let mut device_features = 1u64 << VIRTIO_F_VERSION_1;
+        let mut device_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
         if virgl_enabled || venus_enabled {
             device_features |= 1u64 << VIRTIO_GPU_F_VIRGL;
         }
@@ -2128,49 +2128,74 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             .map(|q| usize::from(q.size()).max(1))
             .unwrap_or(0);
         let mut completed = false;
-        for _ in 0..budget {
-            let Some((head, req, writable, truncated)) =
-                guard.config.queues.get_mut(GPU_CONTROL_Q).and_then(|q| {
-                    let mut chain = q.pop_descriptor_chain(&mem)?;
-                    let head = chain.head_index();
-                    let (req, writable, truncated) = read_chain(&mut chain, &mem);
-                    Some((head, req, writable, truncated))
-                })
-            else {
-                break;
-            };
-            let resp = if truncated {
-                encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, 0, 0, 0).to_vec()
-            } else {
-                Self::handle_ctrl_cmd_with_venus(
-                    &mut guard,
-                    &mem,
-                    &req,
-                    virgl.as_deref_mut(),
-                    venus.as_deref_mut(),
-                )
-            };
-            let written = write_writable(&mem, &writable, &resp);
-            if let Some(q) = guard.config.queues.get_mut(GPU_CONTROL_Q) {
-                let _ = q.add_used(&mem, head, written);
+        let mut processed = 0usize;
+        if let Some(q) = guard.config.queues.get_mut(GPU_CONTROL_Q) {
+            let _ = q.disable_notification(&mem);
+        }
+        loop {
+            while processed < budget {
+                let Some((head, req, writable, truncated)) =
+                    guard.config.queues.get_mut(GPU_CONTROL_Q).and_then(|q| {
+                        let mut chain = q.pop_descriptor_chain(&mem)?;
+                        let head = chain.head_index();
+                        let (req, writable, truncated) = read_chain(&mut chain, &mem);
+                        Some((head, req, writable, truncated))
+                    })
+                else {
+                    break;
+                };
+                let resp = if truncated {
+                    encode_ctrl_hdr(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, 0, 0, 0).to_vec()
+                } else {
+                    Self::handle_ctrl_cmd_with_venus(
+                        &mut guard,
+                        &mem,
+                        &req,
+                        virgl.as_deref_mut(),
+                        venus.as_deref_mut(),
+                    )
+                };
+                let written = write_writable(&mem, &writable, &resp);
+                if let Some(q) = guard.config.queues.get_mut(GPU_CONTROL_Q) {
+                    let _ = q.add_used(&mem, head, written);
+                }
+                completed = true;
+                processed += 1;
             }
-            completed = true;
+            let more = guard
+                .config
+                .queues
+                .get_mut(GPU_CONTROL_Q)
+                .is_some_and(|q| q.enable_notification(&mem).unwrap_or(false));
+            if !more || processed >= budget {
+                break;
+            }
+            if let Some(q) = guard.config.queues.get_mut(GPU_CONTROL_Q) {
+                let _ = q.disable_notification(&mem);
+            }
         }
         if completed {
-            let pic = guard.pic.clone();
-            let msix = guard.msix.clone();
-            let irq_line = guard.irq_line;
-            let use_level = guard.level_trigger;
-            signal_virtio_queue_interrupt(
-                &mut guard.config,
-                msix.as_ref(),
-                GPU_CONTROL_Q,
-                pic.as_ref(),
-                irq_line,
-                use_level,
-            );
-            if let Some(inj) = guard.injector.as_ref() {
-                let _ = inj.kick();
+            let need_irq = guard
+                .config
+                .queues
+                .get_mut(GPU_CONTROL_Q)
+                .is_none_or(|q| q.needs_notification(&mem).unwrap_or(true));
+            if need_irq {
+                let pic = guard.pic.clone();
+                let msix = guard.msix.clone();
+                let irq_line = guard.irq_line;
+                let use_level = guard.level_trigger;
+                signal_virtio_queue_interrupt(
+                    &mut guard.config,
+                    msix.as_ref(),
+                    GPU_CONTROL_Q,
+                    pic.as_ref(),
+                    irq_line,
+                    use_level,
+                );
+                if let Some(inj) = guard.injector.as_ref() {
+                    let _ = inj.kick();
+                }
             }
         }
     }
@@ -2187,33 +2212,58 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             .map(|q| usize::from(q.size()).max(1))
             .unwrap_or(0);
         let mut completed = false;
-        for _ in 0..budget {
-            let Some(head) = guard.config.queues.get_mut(GPU_CURSOR_Q).and_then(|q| {
-                let chain = q.pop_descriptor_chain(&mem)?;
-                Some(chain.head_index())
-            }) else {
-                break;
-            };
-            if let Some(q) = guard.config.queues.get_mut(GPU_CURSOR_Q) {
-                let _ = q.add_used(&mem, head, 0);
+        let mut processed = 0usize;
+        if let Some(q) = guard.config.queues.get_mut(GPU_CURSOR_Q) {
+            let _ = q.disable_notification(&mem);
+        }
+        loop {
+            while processed < budget {
+                let Some(head) = guard.config.queues.get_mut(GPU_CURSOR_Q).and_then(|q| {
+                    let chain = q.pop_descriptor_chain(&mem)?;
+                    Some(chain.head_index())
+                }) else {
+                    break;
+                };
+                if let Some(q) = guard.config.queues.get_mut(GPU_CURSOR_Q) {
+                    let _ = q.add_used(&mem, head, 0);
+                }
+                completed = true;
+                processed += 1;
             }
-            completed = true;
+            let more = guard
+                .config
+                .queues
+                .get_mut(GPU_CURSOR_Q)
+                .is_some_and(|q| q.enable_notification(&mem).unwrap_or(false));
+            if !more || processed >= budget {
+                break;
+            }
+            if let Some(q) = guard.config.queues.get_mut(GPU_CURSOR_Q) {
+                let _ = q.disable_notification(&mem);
+            }
         }
         if completed {
-            let pic = guard.pic.clone();
-            let msix = guard.msix.clone();
-            let irq_line = guard.irq_line;
-            let use_level = guard.level_trigger;
-            signal_virtio_queue_interrupt(
-                &mut guard.config,
-                msix.as_ref(),
-                GPU_CURSOR_Q,
-                pic.as_ref(),
-                irq_line,
-                use_level,
-            );
-            if let Some(inj) = guard.injector.as_ref() {
-                let _ = inj.kick();
+            let need_irq = guard
+                .config
+                .queues
+                .get_mut(GPU_CURSOR_Q)
+                .is_none_or(|q| q.needs_notification(&mem).unwrap_or(true));
+            if need_irq {
+                let pic = guard.pic.clone();
+                let msix = guard.msix.clone();
+                let irq_line = guard.irq_line;
+                let use_level = guard.level_trigger;
+                signal_virtio_queue_interrupt(
+                    &mut guard.config,
+                    msix.as_ref(),
+                    GPU_CURSOR_Q,
+                    pic.as_ref(),
+                    irq_line,
+                    use_level,
+                );
+                if let Some(inj) = guard.injector.as_ref() {
+                    let _ = inj.kick();
+                }
             }
         }
     }
@@ -3694,5 +3744,10 @@ mod tests {
         assert_eq!(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0x0208);
         assert_eq!(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0x0209);
         assert_eq!(VIRTIO_GPU_RESP_OK_MAP_INFO, 0x1106);
+
+        // Verify VIRTIO_RING_F_EVENT_IDX is advertised so Linux coalesces doorbell kicks.
+        let dev = VirtioGpuDevice::<MockBackend>::new(1280, 720).unwrap();
+        let guard = dev.state.lock().unwrap();
+        assert_ne!(guard.config.device_features & (1u64 << VIRTIO_RING_F_EVENT_IDX), 0);
     }
 }

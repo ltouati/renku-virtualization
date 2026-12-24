@@ -42,8 +42,21 @@ pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
     stats_handler: Option<Box<StatsHandler<'b>>>,
     stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     vmware_tsc_hz: u64,
+    consecutive_hlt_timeouts: u32,
     last_unknown_rip: u64,
     unknown_exit_count: u64,
+}
+
+/// Adaptive fallback timeout (in microseconds) for `HLT`ed vCPUs waiting on
+/// in-kernel vLAPIC timers. External VirtIO IRQs and SMP IPIs wake the condvar
+/// immediately (0 us); this fallback only governs timer re-entry cadence:
+/// 1 ms (matches Linux `CONFIG_HZ=1000`) -> 2 ms -> 4 ms when deeply idle.
+fn hlt_timeout_us(consecutive_timeouts: u32) -> u64 {
+    match consecutive_timeouts {
+        0 => 1_000,
+        1..=2 => 2_000,
+        _ => 4_000,
+    }
 }
 
 /// VMware hypervisor backdoor I/O port (`IN EAX, DX`) used by Linux's `vmware`
@@ -81,6 +94,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             stats_handler: None,
             stop_flag: None,
             vmware_tsc_hz: 0,
+            consecutive_hlt_timeouts: 0,
             last_unknown_rip: 0,
             unknown_exit_count: 0,
         }
@@ -359,16 +373,19 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             stats_handler(VmStatsEvent::Halted(true));
         }
         while *halted && !self.is_stopped() {
+            let timeout_us = hlt_timeout_us(self.consecutive_hlt_timeouts);
             let res = self
                 .vcpu
                 .condvar
-                .wait_timeout(halted, std::time::Duration::from_micros(500))
+                .wait_timeout(halted, std::time::Duration::from_micros(timeout_us))
                 .map_err(|_| anyhow!("Poisoned VCPU condvar mutex"))?;
             halted = res.0;
             if res.1.timed_out() {
+                self.consecutive_hlt_timeouts = self.consecutive_hlt_timeouts.saturating_add(1);
                 *halted = false;
                 break;
             }
+            self.consecutive_hlt_timeouts = 0;
         }
         if let Some(stats_handler) = self.stats_handler.as_mut() {
             stats_handler(VmStatsEvent::Halted(false));
@@ -412,6 +429,9 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         }
         if !matches!(exit, VmExit::Unknown(_)) {
             self.unknown_exit_count = 0;
+        }
+        if !matches!(exit, VmExit::Halted { .. }) {
+            self.consecutive_hlt_timeouts = 0;
         }
 
         let action = match exit {
@@ -980,5 +1000,14 @@ mod tests {
         let mut runner = VcpuRunner::new(&mut vcpu);
         let exit = runner.run().expect("runner should exit cleanly");
         assert!(matches!(exit, VmExit::Shutdown));
+    }
+
+    #[test]
+    fn test_hlt_timeout_us_adaptive_backoff() {
+        assert_eq!(hlt_timeout_us(0), 1_000);
+        assert_eq!(hlt_timeout_us(1), 2_000);
+        assert_eq!(hlt_timeout_us(2), 2_000);
+        assert_eq!(hlt_timeout_us(3), 4_000);
+        assert_eq!(hlt_timeout_us(100), 4_000);
     }
 }

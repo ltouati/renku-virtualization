@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 
 use log::debug;
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
+use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use virtio_device::{VirtioDeviceActions, VirtioMmioDevice};
 use virtio_queue::QueueT;
 use vm_device::MutDeviceMmio;
@@ -622,14 +623,23 @@ where
                         self.device.with_config(|config| {
                             config.device_status |= VIRTIO_STATUS_FAILED;
                         });
-                    } else if VirtioDeviceActions::activate(&mut self.device).is_err() {
-                        log::error!(
-                            "VirtIO Modern PCI activate failed (dev_type={})",
-                            self.device.device_type()
-                        );
+                    } else {
                         self.device.with_config(|config| {
-                            config.device_status |= VIRTIO_STATUS_FAILED;
+                            let event_idx =
+                                (config.driver_features & (1u64 << VIRTIO_RING_F_EVENT_IDX)) != 0;
+                            for q in &mut config.queues {
+                                q.set_event_idx(event_idx);
+                            }
                         });
+                        if VirtioDeviceActions::activate(&mut self.device).is_err() {
+                            log::error!(
+                                "VirtIO Modern PCI activate failed (dev_type={})",
+                                self.device.device_type()
+                            );
+                            self.device.with_config(|config| {
+                                config.device_status |= VIRTIO_STATUS_FAILED;
+                            });
+                        }
                     }
                 }
             }
