@@ -53,6 +53,50 @@ impl<B: HypervisorBackend> Machine<B> {
         Arc::as_ptr(&self.raw)
     }
 
+    /// Return a cloned handle to the underlying hypervisor machine for external
+    /// PCI passthrough / shared-memory devices.
+    #[must_use]
+    pub fn raw_handle(&self) -> Arc<B::MachineHandle> {
+        self.raw.clone()
+    }
+
+    /// Return a cloned reference to the hypervisor backend.
+    #[must_use]
+    pub fn backend(&self) -> Arc<B> {
+        self.backend.clone()
+    }
+
+    /// Map all regions in `guest_memory` into the machine's IOMMU DMA translation table
+    /// (required when physical PCIe devices are passed through to the guest).
+    pub fn map_guest_memory_iommu(&self, guest_memory: &GuestMemoryMmap) -> Result<()> {
+        const NVMM_PROT_RW: u32 = 0x01 | 0x02;
+        for region in guest_memory.iter() {
+            let base = region.start_addr().raw_value();
+            let size = region.len() as usize;
+            let host_ptr = region
+                .get_host_address(MemoryRegionAddress(0))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            unsafe {
+                self.backend
+                    .iommu_map(&self.raw, host_ptr as usize, base, size, NVMM_PROT_RW)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmap all regions in `guest_memory` from the machine's IOMMU DMA translation table.
+    /// Returns an error if any unmap is refused (caller must quarantine host memory).
+    pub fn unmap_guest_memory_iommu(&self, guest_memory: &GuestMemoryMmap) -> Result<()> {
+        for region in guest_memory.iter() {
+            let base = region.start_addr().raw_value();
+            let size = region.len() as usize;
+            unsafe {
+                self.backend.iommu_unmap(&self.raw, base, size)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn create_vcpu(&self, id: u32) -> Result<Vcpu<'_, B>> {
         let mut vcpu_handle = self.backend.create_vcpu_handle();
 
