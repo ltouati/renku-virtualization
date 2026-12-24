@@ -310,8 +310,14 @@ impl Linux64Guest {
         let guest_mem = self.setup_memory(machine)?;
 
         // 2. Load Kernel
-        let (loader_result, _is_long_mode) = self.load_kernel(&guest_mem)?;
-        let entry_point = loader_result.kernel_load.raw_value();
+        // Per the Linux x86-64 boot protocol, when entering a bzImage directly in
+        // 64-bit Long Mode, startup_64 sits at kernel_load + 0x200 (0x100200).
+        let (loader_result, is_elf) = self.load_kernel(&guest_mem)?;
+        let entry_point = if is_elf {
+            loader_result.kernel_load.raw_value()
+        } else {
+            loader_result.kernel_load.raw_value().saturating_add(0x200)
+        };
 
         // 2a. Load Initrd
         let initrd_info = self.load_initrd(&guest_mem, loader_result.kernel_end)?;
