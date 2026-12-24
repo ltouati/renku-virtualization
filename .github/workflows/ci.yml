@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-lint:
+    name: Test & Clippy (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install system test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-utils
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run unit & integration tests
+        run: cargo test --workspace -- --nocapture
+
+      - name: Run Clippy
+        run: cargo clippy -p renku-shm -p qcow2 -p vmm -p vmm-cli --no-deps --all-targets -- -D warnings
+
+  package-renku-x86_64:
+    name: Build & Publish RenkuOS x86_64 .hpkg
+    needs: test-and-lint
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    defaults:
+      run:
+        shell: bash
+    container:
+      image: ghcr.io/renkuos/cross-compiler:x86_64-33d46bf5c300bd34cd07c596431e4545c754ac03
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine package version
+        id: version
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          LATEST_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+          EXACT_TAG=$(git tag --points-at HEAD -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+          if [ -n "$EXACT_TAG" ]; then
+            VERSION="${EXACT_TAG#v}"
+          elif [ -z "$LATEST_TAG" ]; then
+            VERSION="0.1.0"
+          else
+            VER_NO_V="${LATEST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER_NO_V"
+            VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust nightly (build-std)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain nightly --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" component add rust-src
+
+      - name: Cross-compile vmm-cli for RenkuOS x86_64
+        env:
+          RENKU_SYSROOT: /system
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nvmm-stub
+          cat > /tmp/nvmm-stub/nvmm_stub.c << 'EOF'
+          #define S(fn) int fn(void) { return 0; }
+          S(nvmm_init) S(nvmm_capability) S(nvmm_machine_create) S(nvmm_machine_destroy)
+          S(nvmm_vcpu_create) S(nvmm_vcpu_destroy) S(nvmm_vcpu_configure)
+          S(nvmm_vcpu_run) S(nvmm_hva_map) S(nvmm_hva_unmap) S(nvmm_gpa_map) S(nvmm_gpa_unmap)
+          S(nvmm_vcpu_getstate) S(nvmm_vcpu_setstate) S(nvmm_vcpu_inject)
+          S(nvmm_vcpu_intwin) S(nvmm_vcpu_dump)
+          S(nvmm_vlapic_read) S(nvmm_vlapic_write) S(nvmm_vlapic_msi)
+          S(nvmm_vioapic_read) S(nvmm_vioapic_write) S(nvmm_vioapic_set_irq)
+          S(nvmm_vpic_read) S(nvmm_vpic_write) S(nvmm_vpic_set_irq)
+          EOF
+          x86_64-unknown-haiku-gcc -shared -fPIC -Wl,-soname,libnvmm.so \
+            -o /tmp/nvmm-stub/libnvmm.so /tmp/nvmm-stub/nvmm_stub.c
+
+          RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-B/system/develop/lib -C link-arg=-L/tmp/nvmm-stub -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
+            cargo build --release -Z build-std=std,panic_abort \
+              --target x86_64-unknown-haiku \
+              -p vmm-cli --bins
+
+      - name: Package RenkuOS .hpkg & SHA-256 checksum
+        env:
+          RENKU_SYSROOT: /system
+          PKG_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p /boot && ln -sfn /system /boot/system
+          if [ ! -e /system/data/licenses/MIT ]; then
+            mkdir -p /system/data/licenses && touch /system/data/licenses/MIT
+          fi
+          python3 - << 'PY'
+          import os, re, shutil, subprocess
+          pkg = shutil.which("package") or "/usr/bin/package"
+          bins = [pkg]
+          out = subprocess.check_output(["ldd", pkg], text=True, stderr=subprocess.DEVNULL)
+          for m in re.findall(r"=>\s+(/\S+)", out):
+              if os.path.isfile(m):
+                  bins.append(m)
+          paths = set()
+          for b in bins:
+              data = open(b, "rb").read()
+              for m in re.findall(rb'/[A-Za-z0-9_./-]+/system/data\x00', data):
+                  paths.add(m.rstrip(b'\x00').decode('utf-8', errors='ignore'))
+          for raw in sorted(paths):
+              if "/../" in raw:
+                  os.makedirs(raw.split("/../", 1)[0], exist_ok=True)
+              norm = os.path.normpath(raw)
+              if norm != "/system/data" and not os.path.exists(norm):
+                  os.makedirs(os.path.dirname(norm), exist_ok=True)
+                  os.symlink("/system/data", norm)
+          PY
+          HPKG_NAME="renku_virtualization-${PKG_VERSION}-1-x86_64.hpkg"
+          python3 packaging/build_hpkg.py --version "${PKG_VERSION}" --output "target/${HPKG_NAME}"
+          (cd target && sha256sum "${HPKG_NAME}" > "${HPKG_NAME}.sha256")
+          cat "target/${HPKG_NAME}.sha256"
+
+      - name: Upload RenkuOS x86_64 .hpkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: renku-virtualization-x86_64-hpkg
+          path: |
+            target/renku_virtualization-${{ steps.version.outputs.version }}-1-x86_64.hpkg
+            target/renku_virtualization-${{ steps.version.outputs.version }}-1-x86_64.hpkg.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Tag & Publish GitHub Release
+    needs: package-renku-x86_64
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download .hpkg artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: renku-virtualization-x86_64-hpkg
+          path: dist
+
+      - name: Tag & create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.package-renku-x86_64.outputs.tag }}
+          VERSION: ${{ needs.package-renku-x86_64.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release ${TAG}"
+            git push origin "$TAG"
+          fi
+          gh release create "$TAG" dist/* \
+            --title "Renku Virtualization Kit ${VERSION}" \
+            --notes "Automated RenkuOS x86_64 release of \`renku_virtualization-${VERSION}-1-x86_64.hpkg\`."

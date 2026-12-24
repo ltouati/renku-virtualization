@@ -1,14 +1,10 @@
 [workspace]
 members = [
+    "renku-shm",
     "qcow2",
+    "linux-loader",
     "vmm",
     "vmm-cli",
     "vmm-bench",
-    "linux-loader",
-    "rsl-proto",
-    "rsl-agent",
-    "rsl-vaapi",
-    "rsl-gui",
-    "rsl"
 ]
 resolver = "2"

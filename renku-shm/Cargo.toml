@@ -1,0 +1,8 @@
+[package]
+name = "renku-shm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "SIMD & Write-Combining shared-memory copy primitives for the Renku Virtualization Kit"
+
+[dependencies]
