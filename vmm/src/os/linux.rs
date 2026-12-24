@@ -2131,16 +2131,16 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
         }
         0x1 => {
             // Mask unsupported/host-sensitive features: MONITOR(3), VMX(5), SMX(6),
-            // PDCM(15), DCA(18), x2APIC(21), TSC-Deadline(24).
-            // Note: FMA(12), XSAVE(26), OSXSAVE(27), AVX(28), F16C(29) are left passthrough
-            // in Vcpu::configure_from_host so NVMM dynamically gates them on xcr0_valid & CR4.OSXSAVE.
+            // PDCM(15), DCA(18), x2APIC(21).
+            // Note: FMA(12), TSC-Deadline(24), XSAVE(26), OSXSAVE(27), AVX(28), F16C(29) are left
+            // passthrough from host/NVMM CPUID so they activate automatically when supported by the
+            // kernel hypervisor (nvmm_vlapic IA32_TSC_DEADLINE & xcr0_valid).
             entry.ecx &= !((1 << 3)
                 | (1 << 5)
                 | (1 << 6)
                 | (1 << 15)
                 | (1 << 18)
-                | (1 << 21)
-                | (1 << 24));
+                | (1 << 21));
             // Mask MCE(7), MCA(14), DS(21), ACPI(22), TM(29), PBE(31).
             entry.edx &= !((1 << 7) | (1 << 14) | (1 << 21) | (1 << 22) | (1 << 29) | (1 << 31));
             entry.edx |= 1 << 9; // APIC
@@ -3558,6 +3558,8 @@ mod tests {
 
         // Clamped max basic & extended leaves
         assert_eq!(find_last(0x0).1, 0x16);
+        // TSC-Deadline (ECX[24]) passes through when advertised by host/NVMM CPUID
+        assert_ne!(find_last(0x1).3 & (1 << 24), 0);
         assert_eq!(find_last(0x8000_0000).1, 0x8000_0008);
 
         // Allowlisted leaves properly shaped
