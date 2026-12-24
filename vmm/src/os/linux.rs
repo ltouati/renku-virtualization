@@ -153,6 +153,7 @@ pub struct Linux64Guest {
     pub extra_pci_devices: Vec<ExtraPciDevice>,
     pub extra_acpi_tables: Vec<Vec<u8>>,
     pub pause_controller: Option<Arc<crate::system::lifecycle::VcpuPauseController>>,
+    pub shutdown_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Linux64Guest {
@@ -187,6 +188,7 @@ impl Linux64Guest {
             extra_pci_devices: Vec::new(),
             extra_acpi_tables: Vec::new(),
             pause_controller: None,
+            shutdown_flag: None,
         }
     }
 
@@ -208,6 +210,12 @@ impl Linux64Guest {
         ctrl: Arc<crate::system::lifecycle::VcpuPauseController>,
     ) -> Self {
         self.pause_controller = Some(ctrl);
+        self
+    }
+
+    #[must_use]
+    pub fn with_shutdown_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.shutdown_flag = Some(flag);
         self
     }
 
@@ -838,7 +846,10 @@ impl Linux64Guest {
         shutdown_guard.helper_threads.push(cmos_handle);
 
         let debug_port = Arc::new(Mutex::new(DebugPort));
-        let reset_evt = Arc::new(AtomicBool::new(false));
+        let reset_evt = self
+            .shutdown_flag
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let i8042 = Arc::new(Mutex::new(I8042Wrapper::new(
             reset_evt.clone(),
             Some(pic.clone()),

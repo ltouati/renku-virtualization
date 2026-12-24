@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use vm_memory::{Address, GuestMemoryBackend, GuestMemoryRegion, MemoryRegionAddress};
+use vmm::devices::ivshmem::{IVSHMEM_BAR2_GPA, IVSHMEM_PCI_SLOT, IvshmemPciDevice};
 use vmm::devices::pci_passthrough::{PciMmioAllocator, PciPassthroughConfig, PciPassthroughDevice};
 use vmm::host_pci::PciBdf;
 use vmm::os::linux::{ExtraPciDevice, Linux64Guest};
@@ -27,6 +28,7 @@ use vmm::system::backend::{HypervisorBackend, NvmmBackend};
 use vmm::system::lifecycle::VcpuPauseController;
 use vmm::system::nvmm::sys::NVMM_IOMMU_NONE;
 use vmm::system::nvmm::system::NVMMSystem;
+use vmm::system::vmachine::vcpu::VcpuInjector;
 
 /// Current C ABI version returned by `rv_abi_version()`.
 pub const RV_ABI_VERSION: u32 = 1;
@@ -191,6 +193,7 @@ pub struct RvVm {
     state: Arc<AtomicI32>,
     pause_ctrl: Arc<VcpuPauseController>,
     stop_requested: Arc<AtomicBool>,
+    injectors: Arc<Mutex<Vec<VcpuInjector<NvmmBackend>>>>,
     event_sink: Arc<Mutex<EventSink>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -206,6 +209,8 @@ impl RvVm {
         config: RvVmConfig,
         state: Arc<AtomicI32>,
         pause_ctrl: Arc<VcpuPauseController>,
+        stop_requested: Arc<AtomicBool>,
+        injectors: Arc<Mutex<Vec<VcpuInjector<NvmmBackend>>>>,
         event_sink: Arc<Mutex<EventSink>>,
     ) {
         let emit = |ev: i32, code: i32| {
@@ -246,7 +251,25 @@ impl RvVm {
                 config.initrd_path.clone(),
             )
             .with_cpus(config.cpus)
-            .with_pause_controller(pause_ctrl.clone());
+            .with_pause_controller(pause_ctrl.clone())
+            .with_shutdown_flag(stop_requested.clone());
+
+            if config.ivshmem_mib > 0 {
+                let ivshmem_bytes = (config.ivshmem_mib as usize) * 1024 * 1024;
+                machine
+                    .map_ivshmem(IVSHMEM_BAR2_GPA, ivshmem_bytes)
+                    .map_err(|e| (RV_ERR_IO, format!("IVSHMEM map failed: {e:#}")))?;
+                let ivs = Arc::new(Mutex::new(IvshmemPciDevice::new(
+                    IVSHMEM_BAR2_GPA as u32,
+                    ivshmem_bytes as u32,
+                )));
+                guest = guest.with_extra_pci_device(ExtraPciDevice {
+                    slot: IVSHMEM_PCI_SLOT,
+                    func: 0,
+                    device: ivs,
+                    mmio: None,
+                });
+            }
 
             if let Some(ref sock) = config.vsock_socket {
                 guest = guest.with_vsock(sock.clone());
@@ -290,6 +313,10 @@ impl RvVm {
                 .load(&mut machine)
                 .map_err(|e| (RV_ERR_IO, format!("guest load failed: {e:#}")))?;
 
+            if let Ok(mut injs) = injectors.lock() {
+                *injs = vcpus.iter().map(|v| v.injector()).collect();
+            }
+
             if has_iommu && !pt_devices.is_empty() {
                 for region in guest_mem.iter() {
                     let base = region.start_addr().raw_value();
@@ -309,6 +336,9 @@ impl RvVm {
             emit(RV_EVENT_STARTED, RV_OK);
 
             let run_res = guest.run(&mut vcpus, &guest_mem, None, None, None, None, false);
+            if let Ok(mut injs) = injectors.lock() {
+                injs.clear();
+            }
             drop(vcpus);
 
             let mut quarantined = false;
@@ -692,6 +722,7 @@ pub unsafe extern "C" fn rv_vm_create(
             state: Arc::new(AtomicI32::new(RV_STATE_CREATED)),
             pause_ctrl: Arc::new(VcpuPauseController::new()),
             stop_requested: Arc::new(AtomicBool::new(false)),
+            injectors: Arc::new(Mutex::new(Vec::new())),
             event_sink: Arc::new(Mutex::new(EventSink {
                 cb: None,
                 user_data: 0,
@@ -748,13 +779,25 @@ pub unsafe extern "C" fn rv_vm_start(vm: *mut RvVm) -> i32 {
             set_last_error("VM cannot be started in its current state");
             return RV_ERR_STATE;
         }
+        v.stop_requested.store(false, Ordering::Release);
         let cfg = v.config.clone();
         let state = v.state.clone();
         let pause_ctrl = v.pause_ctrl.clone();
+        let stop_requested = v.stop_requested.clone();
+        let injectors = v.injectors.clone();
         let event_sink = v.event_sink.clone();
         match std::thread::Builder::new()
             .name("renku-vm-main".to_string())
-            .spawn(move || RvVm::run_guest_blocking(cfg, state, pause_ctrl, event_sink))
+            .spawn(move || {
+                RvVm::run_guest_blocking(
+                    cfg,
+                    state,
+                    pause_ctrl,
+                    stop_requested,
+                    injectors,
+                    event_sink,
+                )
+            })
         {
             Ok(handle) => {
                 *worker = Some(handle);
@@ -818,6 +861,11 @@ pub unsafe extern "C" fn rv_vm_stop(vm: *mut RvVm) -> i32 {
         };
         v.stop_requested.store(true, Ordering::Release);
         v.pause_ctrl.wake_all();
+        if let Ok(injs) = v.injectors.lock() {
+            for inj in injs.iter() {
+                let _ = inj.kick();
+            }
+        }
         if let Ok(mut worker) = v.worker.lock()
             && let Some(handle) = worker.take()
         {
