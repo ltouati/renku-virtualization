@@ -23,8 +23,8 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 use crate::devices::pic::Pic;
 use crate::devices::virtio::msix::MsixConfig;
 use crate::devices::virtio::venus::{
-    DynVenusBackend, HostBlobMapper, VIRTIO_GPU_CAPSET_VENUS, VIRTIO_GPU_SHM_BAR2_GPA,
-    VIRTIO_GPU_SHM_BAR2_SIZE, VenusBackend,
+    DynVenusBackend, HostBlobMapper, VENUS_BLOB_FLAG_HOST_SHADOW, VIRTIO_GPU_CAPSET_VENUS,
+    VIRTIO_GPU_SHM_BAR2_GPA, VIRTIO_GPU_SHM_BAR2_SIZE, VenusBackend, venus_blob_create_flags,
 };
 use crate::devices::virtio::virgl::{
     DynVirglBackend, PIPE_TEXTURE_2D, VIRGL_CAPSET_VIRGL, VIRGL_CAPSET_VIRGL2,
@@ -99,9 +99,10 @@ const MAX_RESOURCE_LEVELS: u32 = 16;
 const MAX_RESOURCE_SAMPLES: u32 = 16;
 const MAX_RESOURCES: usize = 4096;
 const MAX_TOTAL_RESOURCE_BYTES: usize = 1024 * 1024 * 1024;
-/// Tighter total resource cap when backed by `gpu_microvm` Venus (default 768 MiB microVM RAM)
-/// so a guest compositor cannot OOM-kill `virgl_render_server` inside `gpu_microvm`.
-const MAX_VENUS_RESOURCE_BYTES: usize = 256 * 1024 * 1024;
+/// Cap host-RAM / BAR4 GPU resource allocation (`2D`, `MEM_GUEST`, and `MAPPABLE` `HOST3D`
+/// blobs) when backed by `gpu_microvm` Venus. Non-mappable `HOST3D` (`HOST_SHADOW`) blobs
+/// live in GPU VRAM and are accounted separately against `VenusBackend::vram_budget_bytes()`.
+const MAX_VENUS_RESOURCE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_BLOB_SIZE: u64 = 64 * 1024 * 1024;
 const BLOB_PAGE_SIZE: u64 = 4096;
 const MAX_CAPSET_BYTES: usize = 64 * 1024;
@@ -146,6 +147,9 @@ struct GpuBlobResource {
     map_info: u32,
     /// Offset inside the host-visible PCI BAR2 while mapped into guest EPT/NPT.
     mapped_offset: Option<u64>,
+    /// True for non-mappable `HOST3D` (`HOST_SHADOW`) blobs backed by GPU VRAM rather than
+    /// host/BAR4 RAM, accounted against `total_vram_bytes` instead of `total_resource_bytes`.
+    is_vram_shadow: bool,
 }
 
 struct SharedState<B: HypervisorBackend> {
@@ -162,6 +166,7 @@ struct SharedState<B: HypervisorBackend> {
     blobs: HashMap<u32, GpuBlobResource>,
     total_resource_bytes: usize,
     resource_budget_bytes: usize,
+    total_vram_bytes: usize,
     contexts: HashSet<u32>,
     venus_contexts: HashSet<u32>,
     scanout_resource_id: Option<u32>,
@@ -376,8 +381,8 @@ fn should_init_virgl(venus_ok: bool, venus_host_present: bool, force_virgl_zink:
     !venus_ok && !venus_host_present
 }
 
-/// Cap total GPU resource allocation to 256 MiB when backed by `gpu_microvm` Venus so
-/// heavy guest compositors (Chrome/Skia) cannot OOM-kill `gpu_microvm`.
+/// Cap total GPU resource allocation to `MAX_VENUS_RESOURCE_BYTES` (512 MiB) when backed by
+/// `gpu_microvm` Venus so heavy guest compositors (Chrome/Skia) cannot OOM-kill `gpu_microvm`.
 fn resource_budget_for_mode(venus_enabled: bool) -> usize {
     if venus_enabled {
         MAX_VENUS_RESOURCE_BYTES
@@ -528,6 +533,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             blobs: HashMap::new(),
             total_resource_bytes: 0,
             resource_budget_bytes: resource_budget_for_mode(venus_enabled),
+            total_vram_bytes: 0,
             contexts: HashSet::new(),
             venus_contexts: HashSet::new(),
             scanout_resource_id: None,
@@ -603,6 +609,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
         }
         guard.resources.clear();
         guard.total_resource_bytes = 0;
+        guard.total_vram_bytes = 0;
         guard.contexts.clear();
         guard.scanout_resource_id = None;
     }
@@ -858,9 +865,15 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     if let Some(vn) = venus.as_deref_mut() {
                         vn.blob_destroy(res_id);
                     }
-                    state.total_resource_bytes = state
-                        .total_resource_bytes
-                        .saturating_sub(blob.size as usize);
+                    if blob.is_vram_shadow {
+                        state.total_vram_bytes = state
+                            .total_vram_bytes
+                            .saturating_sub(blob.size as usize);
+                    } else {
+                        state.total_resource_bytes = state
+                            .total_resource_bytes
+                            .saturating_sub(blob.size as usize);
+                    }
                 } else if let Some(v) = virgl.as_deref_mut() {
                     v.resource_unref(res_id);
                     if let Some(removed) = state.resources.remove(&res_id) {
@@ -1312,6 +1325,10 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     .to_vec();
                 }
                 if state.resources.len() + state.blobs.len() >= MAX_RESOURCES {
+                    log::warn!(
+                        "VirtIO-GPU CREATE_BLOB OOM (count): res_id={res_id} ctx={ctx_id} mem={blob_mem} size={size} count={}",
+                        state.resources.len() + state.blobs.len()
+                    );
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -1329,7 +1346,15 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 };
-                let Some(new_total) = state.total_resource_bytes.checked_add(size_usize) else {
+                let is_vram_shadow = (venus_blob_create_flags(blob_mem, blob_flags, blob_id)
+                    & VENUS_BLOB_FLAG_HOST_SHADOW)
+                    != 0;
+                let (cur_bytes, budget_bytes) = if is_vram_shadow {
+                    (state.total_vram_bytes, vn.vram_budget_bytes())
+                } else {
+                    (state.total_resource_bytes, state.resource_budget_bytes)
+                };
+                let Some(new_total) = cur_bytes.checked_add(size_usize) else {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -1338,7 +1363,11 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 };
-                if new_total > state.resource_budget_bytes {
+                if new_total > budget_bytes {
+                    log::warn!(
+                        "VirtIO-GPU CREATE_BLOB OOM ({} budget): res_id={res_id} ctx={ctx_id} mem={blob_mem} size={size} total={new_total} budget={budget_bytes}",
+                        if is_vram_shadow { "vram" } else { "host" }
+                    );
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -1347,16 +1376,24 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                let Ok(mapping) =
-                    vn.blob_create(ctx_id, res_id, blob_mem, blob_flags, blob_id, size)
-                else {
-                    return encode_ctrl_hdr(
-                        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
-                        flags,
-                        fence_id,
-                        ctx_id,
-                    )
-                    .to_vec();
+                let mapping = match vn.blob_create(
+                    ctx_id, res_id, blob_mem, blob_flags, blob_id, size,
+                ) {
+                    Ok(m) => m,
+                    Err(rc) => {
+                        log::warn!(
+                            "VirtIO-GPU CREATE_BLOB OOM (venus rc={rc}): res_id={res_id} ctx={ctx_id} mem={blob_mem} flags={blob_flags:#x} bid={blob_id} size={size} host_total={} vram_total={}",
+                            state.total_resource_bytes,
+                            state.total_vram_bytes
+                        );
+                        return encode_ctrl_hdr(
+                            VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                            flags,
+                            fence_id,
+                            ctx_id,
+                        )
+                        .to_vec();
+                    }
                 };
                 state.blobs.insert(
                     res_id,
@@ -1366,9 +1403,14 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                         host_ptr: mapping.host_ptr,
                         map_info: mapping.map_info,
                         mapped_offset: None,
+                        is_vram_shadow,
                     },
                 );
-                state.total_resource_bytes = new_total;
+                if is_vram_shadow {
+                    state.total_vram_bytes = new_total;
+                } else {
+                    state.total_resource_bytes = new_total;
+                }
                 encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
             }
             VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB => {
@@ -1657,9 +1699,15 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                             if let Some(vn) = venus.as_deref_mut() {
                                 vn.blob_destroy(rid);
                             }
-                            state.total_resource_bytes = state
-                                .total_resource_bytes
-                                .saturating_sub(blob.size as usize);
+                            if blob.is_vram_shadow {
+                                state.total_vram_bytes = state
+                                    .total_vram_bytes
+                                    .saturating_sub(blob.size as usize);
+                            } else {
+                                state.total_resource_bytes = state
+                                    .total_resource_bytes
+                                    .saturating_sub(blob.size as usize);
+                            }
                             if state.scanout_resource_id == Some(rid) {
                                 state.scanout_resource_id = None;
                             }
@@ -3368,6 +3416,270 @@ mod tests {
         assert!(should_init_virgl(false, false, false));
         assert_eq!(resource_budget_for_mode(true), MAX_VENUS_RESOURCE_BYTES);
         assert_eq!(resource_budget_for_mode(false), MAX_TOTAL_RESOURCE_BYTES);
+    }
+
+    #[test]
+    fn test_virtio_gpu_venus_budget_allows_2560x1440_youtube_maximize() {
+        #[derive(Default)]
+        struct CountingVenus {
+            ctxs: std::collections::HashSet<u32>,
+        }
+        impl VenusBackend for CountingVenus {
+            fn get_capset_info(&mut self) -> (u32, u32) {
+                (0, 16)
+            }
+            fn fill_caps(&mut self, _version: u32, out: &mut [u8]) {
+                out.fill(0);
+            }
+            fn ctx_create(&mut self, guest_ctx_id: u32, _name: &[u8]) -> Result<(), i32> {
+                self.ctxs.insert(guest_ctx_id);
+                Ok(())
+            }
+            fn ctx_destroy(&mut self, guest_ctx_id: u32) {
+                self.ctxs.remove(&guest_ctx_id);
+            }
+            fn blob_create(
+                &mut self,
+                guest_ctx_id: u32,
+                guest_res_id: u32,
+                _blob_mem: u32,
+                _blob_flags: u32,
+                _blob_id: u64,
+                size: u64,
+            ) -> Result<crate::devices::virtio::venus::VenusBlobMapping, i32> {
+                if guest_ctx_id != 0 && !self.ctxs.contains(&guest_ctx_id) {
+                    return Err(-2);
+                }
+                Ok(crate::devices::virtio::venus::VenusBlobMapping {
+                    host_ptr: 0x7000_0000 + (guest_res_id as usize) * 0x1000,
+                    size: size as usize,
+                    map_info: 1,
+                })
+            }
+            fn blob_destroy(&mut self, _guest_res_id: u32) {}
+            fn submit_cs(&mut self, _guest_ctx_id: u32, _cmd: &[u8], _w: bool) -> Result<(), i32> {
+                Ok(())
+            }
+        }
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap();
+        let dev = VirtioGpuDevice::<MockBackend>::new(2560, 1440).unwrap();
+        let mut guard = dev.state.lock().unwrap();
+        guard.resource_budget_bytes = resource_budget_for_mode(true);
+        let mut venus = CountingVenus::default();
+
+        // Create Venus context 1 (Chrome GPU process): hdr(24) + nlen(4) + context_init(4) + debug_name(64).
+        let mut ctx_create = vec![0u8; CTRL_HDR_SIZE + 72];
+        ctx_create[0..4].copy_from_slice(&VIRTIO_GPU_CMD_CTX_CREATE.to_le_bytes());
+        ctx_create[16..20].copy_from_slice(&1u32.to_le_bytes());
+        ctx_create[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8]
+            .copy_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &ctx_create,
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+
+        let make_create_blob = |ctx_id: u32, res_id: u32, blob_mem: u32, blob_id: u64, size: u64| {
+            let mut req = vec![0u8; CTRL_HDR_SIZE + 32];
+            req[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB.to_le_bytes());
+            req[16..20].copy_from_slice(&ctx_id.to_le_bytes());
+            req[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&res_id.to_le_bytes());
+            req[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8].copy_from_slice(&blob_mem.to_le_bytes());
+            req[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 12].copy_from_slice(&1u32.to_le_bytes());
+            req[CTRL_HDR_SIZE + 16..CTRL_HDR_SIZE + 24].copy_from_slice(&blob_id.to_le_bytes());
+            req[CTRL_HDR_SIZE + 24..CTRL_HDR_SIZE + 32].copy_from_slice(&size.to_le_bytes());
+            req
+        };
+
+        // 224 MiB of active YouTube video/Skia HOST3D blobs before maximizing.
+        let chunk_32m = 32u64 * 1024 * 1024;
+        for res_id in 1..=7 {
+            let req = make_create_blob(1, res_id, 2, res_id as u64, chunk_32m);
+            let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                &mut guard,
+                &mem,
+                &req,
+                None,
+                Some(&mut venus),
+            );
+            assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        }
+
+        // Maximize to 2560x1440: 4 x 15 MiB swapchain blobs (total 284 MiB > old 256 MiB cap).
+        let swapchain_15m = 15u64 * 1024 * 1024;
+        for res_id in 90..=93 {
+            let req = make_create_blob(0, res_id, 1, 0, swapchain_15m);
+            let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                &mut guard,
+                &mem,
+                &req,
+                None,
+                Some(&mut venus),
+            );
+            assert_eq!(
+                read_u32_le(&resp, 0),
+                VIRTIO_GPU_RESP_OK_NODATA,
+                "2560x1440 swapchain blob res_id={res_id} must not OOM during maximize"
+            );
+        }
+
+        // Still fails closed once total exceeds the 512 MiB Venus resource cap.
+        let mut next_id = 100u32;
+        while guard.total_resource_bytes + (chunk_32m as usize) <= 512 * 1024 * 1024 {
+            let req = make_create_blob(1, next_id, 2, next_id as u64, chunk_32m);
+            let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                &mut guard,
+                &mem,
+                &req,
+                None,
+                Some(&mut venus),
+            );
+            assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+            next_id += 1;
+        }
+        let over = make_create_blob(1, next_id, 2, next_id as u64, chunk_32m);
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &over,
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+    }
+
+    #[test]
+    fn test_virtio_gpu_splits_host_ram_and_vram_budgets_dynamically() {
+        use crate::devices::virtio::venus::{VenusBackend, VenusBlobMapping};
+
+        struct DgpuVenus {
+            vram_budget: usize,
+        }
+        impl VenusBackend for DgpuVenus {
+            fn get_capset_info(&mut self) -> (u32, u32) {
+                (0, 16)
+            }
+            fn fill_caps(&mut self, _v: u32, _out: &mut [u8]) {}
+            fn ctx_create(&mut self, _ctx_id: u32, _name: &[u8]) -> Result<(), i32> {
+                Ok(())
+            }
+            fn ctx_destroy(&mut self, _ctx_id: u32) {}
+            fn blob_create(
+                &mut self,
+                _ctx_id: u32,
+                _res_id: u32,
+                _blob_mem: u32,
+                _blob_flags: u32,
+                _blob_id: u64,
+                size: u64,
+            ) -> Result<VenusBlobMapping, i32> {
+                Ok(VenusBlobMapping {
+                    host_ptr: 0,
+                    size: size as usize,
+                    map_info: 0,
+                })
+            }
+            fn blob_destroy(&mut self, _res_id: u32) {}
+            fn submit_cs(&mut self, _ctx_id: u32, _cmd: &[u8], _wait: bool) -> Result<(), i32> {
+                Ok(())
+            }
+            fn vram_budget_bytes(&self) -> usize {
+                self.vram_budget
+            }
+        }
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap();
+        let dev = VirtioGpuDevice::<MockBackend>::new(2560, 1440).unwrap();
+        let mut guard = dev.state.lock().unwrap();
+        guard.resource_budget_bytes = resource_budget_for_mode(true); // 512 MiB host RAM cap
+        let mut venus = DgpuVenus {
+            vram_budget: 2 * 1024 * 1024 * 1024, // 2 GiB dGPU VRAM budget
+        };
+
+        let mut ctx_create = vec![0u8; CTRL_HDR_SIZE + 72];
+        ctx_create[0..4].copy_from_slice(&VIRTIO_GPU_CMD_CTX_CREATE.to_le_bytes());
+        ctx_create[16..20].copy_from_slice(&1u32.to_le_bytes());
+        ctx_create[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8]
+            .copy_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &ctx_create,
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+
+        let make_blob = |ctx_id: u32, res_id: u32, blob_mem: u32, blob_flags: u32, blob_id: u64, size: u64| {
+            let mut req = vec![0u8; CTRL_HDR_SIZE + 32];
+            req[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB.to_le_bytes());
+            req[16..20].copy_from_slice(&ctx_id.to_le_bytes());
+            req[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&res_id.to_le_bytes());
+            req[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8].copy_from_slice(&blob_mem.to_le_bytes());
+            req[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 12].copy_from_slice(&blob_flags.to_le_bytes());
+            req[CTRL_HDR_SIZE + 16..CTRL_HDR_SIZE + 24].copy_from_slice(&blob_id.to_le_bytes());
+            req[CTRL_HDR_SIZE + 24..CTRL_HDR_SIZE + 32].copy_from_slice(&size.to_le_bytes());
+            req
+        };
+
+        // 1) Allocate 1 GiB of non-mappable HOST3D (HOST_SHADOW) VRAM blobs:
+        //    succeeds even though host-RAM cap is 512 MiB, and does NOT touch total_resource_bytes.
+        let chunk_64m = 64u64 * 1024 * 1024;
+        for res_id in 1..=16 {
+            let req = make_blob(1, res_id, 2, 0, res_id as u64, chunk_64m);
+            let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                &mut guard,
+                &mem,
+                &req,
+                None,
+                Some(&mut venus),
+            );
+            assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        }
+        assert_eq!(guard.total_resource_bytes, 0);
+        assert_eq!(guard.total_vram_bytes, 1024 * 1024 * 1024);
+
+        // 2) Allocate 512 MiB of host-RAM MEM_GUEST blobs: succeeds up to 512 MiB, fails on overflow.
+        for res_id in 100..=107 {
+            let req = make_blob(0, res_id, 1, 1, 0, chunk_64m);
+            let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+                &mut guard,
+                &mem,
+                &req,
+                None,
+                Some(&mut venus),
+            );
+            assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        }
+        assert_eq!(guard.total_resource_bytes, 512 * 1024 * 1024);
+        let over_host = make_blob(0, 108, 1, 1, 0, chunk_64m);
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &over_host,
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+
+        // 3) Unref one VRAM blob -> decrements total_vram_bytes, leaves total_resource_bytes intact.
+        let mut unref = vec![0u8; CTRL_HDR_SIZE + 8];
+        unref[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_UNREF.to_le_bytes());
+        unref[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&1u32.to_le_bytes());
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &unref,
+            None,
+            Some(&mut venus),
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        assert_eq!(guard.total_vram_bytes, 1024 * 1024 * 1024 - chunk_64m as usize);
+        assert_eq!(guard.total_resource_bytes, 512 * 1024 * 1024);
     }
 
     #[test]

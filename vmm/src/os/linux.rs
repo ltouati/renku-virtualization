@@ -676,15 +676,18 @@ impl Linux64Guest {
 
         // I'll read the rest of `linux.rs` first to be safe.
 
-        // Measure actual host TSC frequency once at VM start so kvm-clock and
-        // CPUID Leaf 0x16 match both AMD and Intel hosts accurately.
+        // Measure actual host TSC frequency once at VM start so CPUID Leaf 0x4000_0010
+        // and Leaf 0x16 match both AMD and Intel hosts accurately.
         let host_tsc_hz = measure_host_tsc_hz();
-        let host_tsc_mhz = ((host_tsc_hz + 500_000) / 1_000_000) as u32;
-        info!("Measured host TSC frequency: {host_tsc_hz} Hz ({host_tsc_mhz} MHz)");
+        let host_tsc_khz = ((host_tsc_hz + 500) / 1_000).clamp(100_000, u64::from(u32::MAX)) as u32;
+        let host_tsc_mhz = (host_tsc_khz + 500) / 1_000;
+        info!(
+            "Measured host TSC frequency: {host_tsc_hz} Hz ({host_tsc_khz} kHz / {host_tsc_mhz} MHz)"
+        );
 
         // Configure per-vCPU CPUID (unique Initial APIC ID + topology) on BSP and all APs.
         for vcpu in vcpus.iter_mut() {
-            configure_vcpu_cpuid(vcpu, vcpu.id(), num_cpus, host_tsc_mhz)?;
+            configure_vcpu_cpuid(vcpu, vcpu.id(), num_cpus, host_tsc_khz)?;
         }
 
         // SMP coordinator tracks AP INIT/SIPI startup state and registers every vCPU's injector.
@@ -1766,6 +1769,7 @@ impl Linux64Guest {
             let bsp_telemetry_stats = self.telemetry.clone();
 
             let mut runner = VcpuRunner::new(bsp)
+                .with_vmware_tsc_hz(host_tsc_hz)
                 .with_stop_flag(shutdown_flag.clone())
                 .on_msr(move |vcpu, msr, is_write, val, npc| {
                     handle_msr_exit(
@@ -2109,8 +2113,9 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
     vcpu: &mut Vcpu<'_, B>,
     vcpu_id: u32,
     num_cpus: u8,
-    host_tsc_mhz: u32,
+    host_tsc_khz: u32,
 ) -> anyhow::Result<()> {
+    let host_tsc_mhz = (host_tsc_khz + 500) / 1_000;
     let max_cores_minus_one = u32::from(num_cpus.saturating_sub(1));
     vcpu.configure_from_host(|entry| match entry.leaf {
         0x0 => {
@@ -2191,6 +2196,38 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
     let freq_ecx = 100;
     vcpu.configure_cpuid(
         0x16, freq_eax, freq_ebx, freq_ecx, 0, !freq_eax, !freq_ebx, !freq_ecx, !0,
+    )?;
+
+    // Expose the standard Hypervisor Timing Leaf (CPUID 0x4000_0000 "VMwareVMware" +
+    // 0x4000_0010 tsc_khz / 1 GHz LAPIC bus clock) so Linux calibrates TSC cleanly on
+    // both AMD and Intel hosts without PIT/PMTIMER calibration loops or VMMCALL traps,
+    // switching to zero-VMEXIT `clocksource=tsc` (vDSO RDTSC) instead of `acpi_pm` (PIO 0x608).
+    let hv_max_leaf = 0x4000_0010u32;
+    let hv_ebx = u32::from_le_bytes(*b"VMwa");
+    let hv_ecx = u32::from_le_bytes(*b"reVM");
+    let hv_edx = u32::from_le_bytes(*b"ware");
+    vcpu.configure_cpuid(
+        0x4000_0000,
+        hv_max_leaf,
+        hv_ebx,
+        hv_ecx,
+        hv_edx,
+        !hv_max_leaf,
+        !hv_ebx,
+        !hv_ecx,
+        !hv_edx,
+    )?;
+    let lapic_bus_khz = 1_000_000u32; // 1 GHz vLAPIC bus clock (NVMM default)
+    vcpu.configure_cpuid(
+        0x4000_0010,
+        host_tsc_khz,
+        lapic_bus_khz,
+        0,
+        0,
+        !host_tsc_khz,
+        !lapic_bus_khz,
+        !0,
+        !0,
     )?;
     Ok(())
 }
@@ -2477,6 +2514,7 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
         let ap_telemetry_stats = telemetry.clone();
 
         let mut runner = VcpuRunner::new(ap)
+            .with_vmware_tsc_hz(host_tsc_hz)
             .with_stop_flag(shutdown_flag.clone())
             .on_msr(move |vcpu, msr, is_write, val, npc| {
                 handle_msr_exit(
@@ -3470,7 +3508,7 @@ mod tests {
         let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, backend.clone());
         let mut vcpu = machine.create_vcpu(1).expect("create vcpu");
 
-        super::configure_vcpu_cpuid(&mut vcpu, 1, 4, 2400).expect("configure_vcpu_cpuid");
+        super::configure_vcpu_cpuid(&mut vcpu, 1, 4, 2_400_000).expect("configure_vcpu_cpuid");
 
         let log = backend.cpuid_config_log.lock().unwrap();
         let find_last = |leaf: u32| {
@@ -3508,6 +3546,24 @@ mod tests {
 
         let leaf16 = find_last(0x16);
         assert_eq!((leaf16.1, leaf16.2, leaf16.3, leaf16.4), (2400, 2400, 100, 0));
+
+        // Hypervisor timing leaves (0x4000_0000 + 0x4000_0010) so Linux calibrates TSC
+        // cleanly on both AMD and Intel instead of falling back to acpi_pm PIO VMEXITs.
+        let hv_sig = find_last(0x4000_0000);
+        assert_eq!(
+            (hv_sig.1, hv_sig.2, hv_sig.3, hv_sig.4),
+            (
+                0x4000_0010,
+                u32::from_le_bytes(*b"VMwa"),
+                u32::from_le_bytes(*b"reVM"),
+                u32::from_le_bytes(*b"ware"),
+            )
+        );
+        let hv_timing = find_last(0x4000_0010);
+        assert_eq!(
+            (hv_timing.1, hv_timing.2, hv_timing.3, hv_timing.4),
+            (2_400_000, 1_000_000, 0, 0)
+        );
 
         let ext1 = find_last(0x8000_0001);
         assert_eq!(ext1.3 & (1 << 2), 0); // SVM masked
@@ -3565,7 +3621,7 @@ mod tests {
 
         let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, backend.clone());
         let mut vcpu = machine.create_vcpu(0).expect("create vcpu");
-        super::configure_vcpu_cpuid(&mut vcpu, 0, 4, 2300).expect("configure_vcpu_cpuid");
+        super::configure_vcpu_cpuid(&mut vcpu, 0, 4, 2_300_000).expect("configure_vcpu_cpuid");
 
         let del_log = backend.cpuid_del_log.lock().unwrap();
         let find_del = |leaf: u32| {

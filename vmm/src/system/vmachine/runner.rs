@@ -41,8 +41,25 @@ pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
     pre_run_handler: Box<PreRunHandler<'a, 'b, B>>,
     stats_handler: Option<Box<StatsHandler<'b>>>,
     stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    vmware_tsc_hz: u64,
     last_unknown_rip: u64,
     unknown_exit_count: u64,
+}
+
+/// VMware hypervisor backdoor I/O port (`IN EAX, DX`) used by Linux's `vmware`
+/// platform to read TSC and LAPIC bus frequencies (`VMWARE_CMD_GETHZ = 45`).
+const VMWARE_BACKDOOR_PORT: u16 = 0x5658;
+const VMWARE_BACKDOOR_MAGIC: u32 = 0x564D_5868; // "VMXh"
+const VMWARE_CMD_GETHZ: u32 = 45;
+const VMWARE_LAPIC_BUS_HZ: u64 = 1_000_000_000; // 1 GHz vLAPIC bus clock
+
+/// Decode a VMware backdoor `GETHZ` (`port 0x5658`, `cmd 45`) query and return
+/// `(out_rax, out_rbx, out_rcx)` = `(tsc_hz_lo, tsc_hz_hi, lapic_bus_hz)`.
+fn encode_vmware_gethz_response(tsc_hz: u64, in_eax: u32, in_ecx: u32) -> Option<(u64, u64, u64)> {
+    if tsc_hz == 0 || in_eax != VMWARE_BACKDOOR_MAGIC || (in_ecx & 0xFFFF) != VMWARE_CMD_GETHZ {
+        return None;
+    }
+    Some((tsc_hz & 0xFFFF_FFFF, tsc_hz >> 32, VMWARE_LAPIC_BUS_HZ))
 }
 
 impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
@@ -63,9 +80,18 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             pre_run_handler: Box::new(|_| Ok(())),
             stats_handler: None,
             stop_flag: None,
+            vmware_tsc_hz: 0,
             last_unknown_rip: 0,
             unknown_exit_count: 0,
         }
+    }
+
+    /// Enable the minimal VMware `GETHZ` (`port 0x5658`, `cmd 45`) responder so
+    /// Linux calibrates `clocksource=tsc` cleanly alongside CPUID `0x4000_0010`.
+    #[must_use]
+    pub fn with_vmware_tsc_hz(mut self, tsc_hz: u64) -> Self {
+        self.vmware_tsc_hz = tsc_hz;
+        self
     }
 
     fn create_io_handler(
@@ -396,8 +422,27 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 op_size,
                 npc,
             } => {
-                let len = usize::from(op_size).min(data.len());
-                (self.io_handler)(port, is_in, &data[..len], op_size, npc)?
+                if self.vmware_tsc_hz > 0
+                    && port == VMWARE_BACKDOOR_PORT
+                    && is_in
+                    && op_size == 4
+                    && let Ok(mut state) = self.vcpu.get_state(regs::STATE_GPRS)
+                    && let Some((out_rax, out_rbx, out_rcx)) = encode_vmware_gethz_response(
+                        self.vmware_tsc_hz,
+                        state.gprs[regs::GPR_RAX] as u32,
+                        state.gprs[regs::GPR_RCX] as u32,
+                    )
+                {
+                    state.gprs[regs::GPR_RAX] = out_rax;
+                    state.gprs[regs::GPR_RBX] = out_rbx;
+                    state.gprs[regs::GPR_RCX] = out_rcx;
+                    state.gprs[regs::GPR_RIP] = npc;
+                    self.vcpu.set_state(&state, regs::STATE_GPRS)?;
+                    VmAction::Continue
+                } else {
+                    let len = usize::from(op_size).min(data.len());
+                    (self.io_handler)(port, is_in, &data[..len], op_size, npc)?
+                }
             }
             VmExit::Memory {
                 gpa,
@@ -450,9 +495,11 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             }
             VmExit::Interrupted => VmAction::Return(VmExit::Interrupted),
             VmExit::Unknown(0) => {
-                // NVMM on RenkuOS might return NONE(0) for unhandled instructions like MSRs.
-                // We attempt to decode the instruction and skip it if it's a known safe-to-ignore instruction (like some MSR ops).
-                self.handle_unknown_exit(0)?
+                // NVMM_VCPU_EXIT_NONE (0): benign host reschedule / signal preemption.
+                // Never treat it as a fatal unknown exit (otherwise healthy CPU-bound
+                // guests running without PIO/MMIO exits abort after 64 preemptions).
+                self.unknown_exit_count = 0;
+                VmAction::Continue
             }
             VmExit::Unknown(reason) => self.handle_unknown_exit(reason)?,
         };
@@ -878,5 +925,60 @@ mod tests {
         let exit = runner.run().expect("runner should exit cleanly");
         assert!(matches!(exit, VmExit::Shutdown));
         assert_eq!(backend.vlapic_writes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_runner_vmware_gethz_io() {
+        let tsc_hz: u64 = 4_291_432_000;
+        assert_eq!(
+            encode_vmware_gethz_response(tsc_hz, VMWARE_BACKDOOR_MAGIC, VMWARE_CMD_GETHZ),
+            Some((tsc_hz & 0xFFFF_FFFF, tsc_hz >> 32, VMWARE_LAPIC_BUS_HZ))
+        );
+        // Upper 16 bits of ECX may carry command flags; lower 16 bits select cmd 45.
+        assert!(
+            encode_vmware_gethz_response(
+                tsc_hz,
+                VMWARE_BACKDOOR_MAGIC,
+                0x0001_0000 | VMWARE_CMD_GETHZ
+            )
+            .is_some()
+        );
+        // Wrong magic, wrong command, or disabled tsc_hz must return None.
+        assert_eq!(encode_vmware_gethz_response(0, VMWARE_BACKDOOR_MAGIC, VMWARE_CMD_GETHZ), None);
+        assert_eq!(encode_vmware_gethz_response(tsc_hz, 0x1234_5678, VMWARE_CMD_GETHZ), None);
+        assert_eq!(encode_vmware_gethz_response(tsc_hz, VMWARE_BACKDOOR_MAGIC, 10), None);
+    }
+
+    #[test]
+    fn test_runner_nvmm_exit_none_does_not_abort_vm() {
+        let backend = Arc::new(MockBackend::new());
+        // 100 consecutive NVMM_VCPU_EXIT_NONE (reason = 0) host preemptions must NOT
+        // trigger the 64-exit unknown-exit abort guard.
+        for _ in 0..100 {
+            backend.queue_run_behavior(|exit| {
+                exit.reason = 0; // NVMM_VCPU_EXIT_NONE
+                0
+            });
+        }
+        backend.queue_run_behavior(|exit| {
+            exit.reason = NVMM_EXIT_SHUTDOWN;
+            0
+        });
+
+        let test_machine = Machine::new(
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        );
+        let mut vcpu = test_machine.create_vcpu(0).expect("create vcpu");
+        let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
+        let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });
+        let mut state_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64State>() });
+        vcpu.raw.0.exit = &mut *exit_struct;
+        vcpu.raw.0.event = &mut *event_struct;
+        vcpu.raw.0.state = &mut *state_struct;
+
+        let mut runner = VcpuRunner::new(&mut vcpu);
+        let exit = runner.run().expect("runner should exit cleanly");
+        assert!(matches!(exit, VmExit::Shutdown));
     }
 }

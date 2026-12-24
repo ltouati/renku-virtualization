@@ -36,6 +36,51 @@ pub const VENUS_BLOB_MEM_HOST3D: u32 = 2;
 pub const VENUS_BLOB_FLAG_MAPPABLE: u32 = 1 << 0;
 /// `VENUS_CTX_FLAG_VIRGL_VENUS` from `renku-venus/include/graphics/venus/venus_protocol.h`.
 pub const VENUS_CTX_FLAG_VIRGL_VENUS: u32 = 1 << 0;
+/// `VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU` / `DISCRETE_GPU` from Vulkan spec.
+pub const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
+pub const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+/// Default VRAM budget for non-mappable `HOST3D` (`HOST_SHADOW`) blobs on integrated GPUs
+/// (shared with `gpu_microvm` 1.5 GiB RAM).
+pub const DEFAULT_IGPU_VRAM_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound on iGPU VRAM budget so shared-RAM GPUs never OOM `gpu_microvm`.
+pub const MAX_IGPU_VRAM_BUDGET_BYTES: usize = 768 * 1024 * 1024;
+/// Default VRAM budget for discrete GPUs when `libvenus_transport.so` does not yet export
+/// `venus_client_get_vram_bytes` (e.g. RTX 3050 8 GiB).
+pub const DEFAULT_DGPU_VRAM_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Hard ceiling on discrete GPU VRAM budget to bound guest-to-host DoS.
+pub const MAX_DGPU_VRAM_BUDGET_BYTES: usize = 16 * 1024 * 1024 * 1024;
+
+/// Compute the VirtIO-GPU VRAM budget for non-mappable `HOST3D` (`HOST_SHADOW`) blobs
+/// from `VenusRspHello::vk_device_type` and an optional `DEVICE_LOCAL` heap size query.
+///
+/// - Discrete GPUs (`VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU`): 75% of queried `DEVICE_LOCAL`
+///   VRAM clamped to `[512 MiB, 16 GiB]`, or `2 GiB` when the heap size is not reported.
+/// - Integrated / virtual / CPU GPUs: 75% of queried heap clamped to `[256 MiB, 768 MiB]`
+///   (safe fraction of `gpu_microvm` 1.5 GiB RAM), or `512 MiB` when not reported.
+pub fn compute_venus_vram_budget(
+    vk_device_type: u32,
+    device_local_heap_bytes: Option<u64>,
+) -> usize {
+    if vk_device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+        match device_local_heap_bytes {
+            Some(vram) if vram > 0 => {
+                let target = (vram / 4).saturating_mul(3);
+                let target_usize = usize::try_from(target).unwrap_or(MAX_DGPU_VRAM_BUDGET_BYTES);
+                target_usize.clamp(DEFAULT_IGPU_VRAM_BUDGET_BYTES, MAX_DGPU_VRAM_BUDGET_BYTES)
+            }
+            _ => DEFAULT_DGPU_VRAM_BUDGET_BYTES,
+        }
+    } else {
+        match device_local_heap_bytes {
+            Some(vram) if vram > 0 => {
+                let target = (vram / 4).saturating_mul(3);
+                let target_usize = usize::try_from(target).unwrap_or(MAX_IGPU_VRAM_BUDGET_BYTES);
+                target_usize.clamp(256 * 1024 * 1024, MAX_IGPU_VRAM_BUDGET_BYTES)
+            }
+            _ => DEFAULT_IGPU_VRAM_BUDGET_BYTES,
+        }
+    }
+}
 /// `VENUS_BLOB_SYNC_TO_DEVICE` / `FROM_DEVICE` directions for spilled HOST3D blobs.
 const VENUS_BLOB_SYNC_TO_DEVICE: u32 = 1;
 const VENUS_BLOB_SYNC_FROM_DEVICE: u32 = 2;
@@ -311,6 +356,11 @@ pub trait VenusBackend: Send {
     }
     fn blob_detach(&mut self, _guest_ctx_id: u32, _guest_res_id: u32) {}
     fn submit_cs(&mut self, guest_ctx_id: u32, cmd: &[u8], wait_reply: bool) -> Result<(), i32>;
+    /// Maximum aggregate byte budget for non-mappable `HOST3D` (`HOST_SHADOW`) blobs
+    /// that live in GPU VRAM rather than host/BAR4 RAM.
+    fn vram_budget_bytes(&self) -> usize {
+        DEFAULT_IGPU_VRAM_BUDGET_BYTES
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +370,7 @@ pub trait VenusBackend: Send {
 type FnConnect = unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut c_void) -> c_int;
 type FnDisconnect = unsafe extern "C" fn(*mut c_void);
 type FnInfo = unsafe extern "C" fn(*mut c_void) -> *const VenusRspHello;
+type FnGetVramBytes = unsafe extern "C" fn(*mut c_void, *mut u64) -> c_int;
 type FnGetCapset =
     unsafe extern "C" fn(*mut c_void, u32, u32, *mut VenusRspGetCapset) -> c_int;
 type FnCtxCreateEx =
@@ -570,6 +621,8 @@ pub struct DynVenusBackend {
     /// Maps guest VirtIO-GPU `resource_id` -> owned host `VenusBlob`.
     blob_map: HashMap<u32, OwnedVenusBlob>,
     scanout_bridge: Arc<ScanoutBridge>,
+    /// Dynamic VRAM budget for non-mappable `HOST3D` (`HOST_SHADOW`) blobs.
+    vram_budget: usize,
 }
 
 // SAFETY: `DynVenusBackend` is owned exclusively by the VirtIO-GPU worker thread.
@@ -612,9 +665,11 @@ impl DynVenusBackend {
         }
 
         let loaded = unsafe {
-            (|| -> Result<(FnConnect, FnInfo, VenusFns), String> {
+            (|| -> Result<(FnConnect, FnInfo, Option<FnGetVramBytes>, VenusFns), String> {
                 let connect: FnConnect = load(dl, c"venus_client_connect")?;
                 let info: FnInfo = load(dl, c"venus_client_info")?;
+                let get_vram_bytes: Option<FnGetVramBytes> =
+                    load(dl, c"venus_client_get_vram_bytes").ok();
                 let fns = VenusFns {
                     dl,
                     disconnect: load(dl, c"venus_client_disconnect")?,
@@ -631,10 +686,10 @@ impl DynVenusBackend {
                     submit_cs: load(dl, c"venus_client_submit_cs")?,
                     wait_fence: load(dl, c"venus_client_wait_fence").ok(),
                 };
-                Ok((connect, info, fns))
+                Ok((connect, info, get_vram_bytes, fns))
             })()
         };
-        let (connect, info, fns) = match loaded {
+        let (connect, info, get_vram_bytes, fns) = match loaded {
             Ok(v) => v,
             Err(e) => {
                 unsafe { libc::dlclose(dl) };
@@ -674,15 +729,24 @@ impl DynVenusBackend {
         }
 
         let hello = unsafe { info(client) };
-        let features = if !hello.is_null() {
-            unsafe { (*hello).server_features }
+        let (features, vk_device_type) = if !hello.is_null() {
+            unsafe { ((*hello).server_features, (*hello).vk_device_type) }
         } else {
-            0
+            (0, 0)
         };
         if (features & VENUS_FEAT_VIRGL_VENUS) == 0 {
             unsafe { (fns.disconnect)(client) };
             return Err("gpu_microvm does not advertise VENUS_FEAT_VIRGL_VENUS".into());
         }
+        let queried_vram = get_vram_bytes.and_then(|f| {
+            let mut bytes = 0u64;
+            if unsafe { f(client, &mut bytes) } == 0 && bytes > 0 {
+                Some(bytes)
+            } else {
+                None
+            }
+        });
+        let vram_budget = compute_venus_vram_budget(vk_device_type, queried_vram);
 
         let mut capset: VenusRspGetCapset = unsafe { std::mem::zeroed() };
         let rc = unsafe { (fns.get_capset)(client, VIRTIO_GPU_CAPSET_VENUS, 0, &mut capset) };
@@ -696,9 +760,11 @@ impl DynVenusBackend {
 
         let capset_data = capset.data[..capset.data_size as usize].to_vec();
         log::info!(
-            "VirtIO-GPU Venus: connected to gpu_microvm (CAPSET_VENUS v{}, {} bytes)",
+            "VirtIO-GPU Venus: connected to gpu_microvm (CAPSET_VENUS v{}, {} bytes, device_type={}, vram_budget={} MiB)",
             capset.capset_version,
-            capset_data.len()
+            capset_data.len(),
+            vk_device_type,
+            vram_budget / (1024 * 1024)
         );
         let scanout_bridge = ScanoutBridge::start(client, fns.blob_export_scanout);
         Ok(Box::new(Self {
@@ -709,6 +775,7 @@ impl DynVenusBackend {
             ctx_map: HashMap::new(),
             blob_map: HashMap::new(),
             scanout_bridge,
+            vram_budget,
         }))
     }
 }
@@ -773,6 +840,10 @@ pub fn venus_blob_needs_attach_barrier(blob_id: u64) -> bool {
 impl VenusBackend for DynVenusBackend {
     fn get_capset_info(&mut self) -> (u32, u32) {
         (self.capset_version, self.capset_data.len() as u32)
+    }
+
+    fn vram_budget_bytes(&self) -> usize {
+        self.vram_budget
     }
 
     fn fill_caps(&mut self, _version: u32, out: &mut [u8]) {
@@ -1236,5 +1307,36 @@ mod tests {
         bridge.stop.store(true, Ordering::Release);
         let _ = handle.join();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn test_compute_venus_vram_budget_dgpu_and_igpu() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // dGPU with 8 GiB VRAM -> 75% = 6 GiB
+        assert_eq!(
+            compute_venus_vram_budget(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, Some(8 * GIB)),
+            6 * 1024 * MIB
+        );
+        // dGPU without queried heap size -> 2 GiB default
+        assert_eq!(
+            compute_venus_vram_budget(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, None),
+            DEFAULT_DGPU_VRAM_BUDGET_BYTES
+        );
+        // dGPU with huge 64 GiB VRAM -> clamped to 16 GiB ceiling
+        assert_eq!(
+            compute_venus_vram_budget(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, Some(64 * GIB)),
+            MAX_DGPU_VRAM_BUDGET_BYTES
+        );
+        // iGPU with 4 GiB shared heap -> clamped to 768 MiB ceiling (safe for 1.5 GiB microVM)
+        assert_eq!(
+            compute_venus_vram_budget(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, Some(4 * GIB)),
+            MAX_IGPU_VRAM_BUDGET_BYTES
+        );
+        // iGPU without queried heap size -> 512 MiB default
+        assert_eq!(
+            compute_venus_vram_budget(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, None),
+            DEFAULT_IGPU_VRAM_BUDGET_BYTES
+        );
     }
 }
