@@ -609,6 +609,7 @@ impl Linux64Guest {
         state.crs[regs::CR4] = cr4;
         state.crs[regs::CR3] = 0xa000;
         state.msrs[regs::MSR_EFER] = efer;
+        state.msrs[regs::MSR_PAT] = 0x0007_0406_0007_0406;
 
         state.fpu.fx_cw = 0x037F;
         state.fpu.fx_mxcsr = 0x1F80;
@@ -2711,6 +2712,14 @@ fn decode_mmio_fallback<M: GuestMemory>(
     decode_mmio_instruction(&code_bytes[..valid_bytes], rip, is_write, Some(&state.gprs))
 }
 
+/// Returns `true` iff every 8-bit entry in `IA32_PAT` (`MSR 0x277`) encodes a valid
+/// x86 PAT memory type (`0=UC, 1=WC, 4=WT, 5=WP, 6=WB, 7=UC-`).
+fn is_valid_pat_msr(val: u64) -> bool {
+    val.to_le_bytes()
+        .iter()
+        .all(|&b| matches!(b, 0 | 1 | 4 | 5 | 6 | 7))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_msr_exit<B: HypervisorBackend>(
     vcpu: &mut Vcpu<'_, B>,
@@ -2858,6 +2867,34 @@ fn handle_msr_exit<B: HypervisorBackend>(
             } else {
                 Ok(VmAction::WriteRdmsr {
                     val: 0x400, // MTRR_CAP_WC
+                    next_rip: npc,
+                })
+            }
+        }
+        // IA32_PAT (0x277) - must precede 0x200..=0x2FE stub range so Linux enables PAT/WC
+        // for IVSHMEM BAR2 (resource2_wc) and VirtIO-GPU Venus host-visible BAR2 mappings.
+        0x277 => {
+            let mut state = vcpu
+                .get_state(sys::NVMM_X64_STATE_MSRS)
+                .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
+            if is_write {
+                if !is_valid_pat_msr(val) {
+                    warn!("VMM: ignored invalid MSR_PAT WRMSR 0x277 = {val:#x}");
+                } else {
+                    state.msrs[sys::NVMM_X64_MSR_PAT] = val;
+                    if let Err(e) = vcpu.set_state(&state, sys::NVMM_X64_STATE_MSRS) {
+                        warn!("VMM: rejected MSR_PAT WRMSR 0x277 = {val:#x}: {e}");
+                    }
+                }
+                Ok(VmAction::SetRip(npc))
+            } else {
+                let pat = state.msrs[sys::NVMM_X64_MSR_PAT];
+                Ok(VmAction::WriteRdmsr {
+                    val: if pat == 0 {
+                        0x0007_0406_0007_0406
+                    } else {
+                        pat
+                    },
                     next_rip: npc,
                 })
             }
@@ -3860,6 +3897,84 @@ mod tests {
             forced_qcow2.effective_disk_format(std::path::Path::new("/disks/rootfs.img")),
             DiskFormat::Qcow2
         );
+    }
+
+    #[test]
+    fn test_msr_pat_read_write_and_validation() {
+        use crate::system::backend::{MockBackend, NvmmMachineHandle};
+
+        let backend = Arc::new(MockBackend::new());
+        let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, backend);
+        let mut vcpu = machine.create_vcpu(0).expect("create vcpu");
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).expect("guest mem");
+        let apic_base = Arc::new(Mutex::new(0xFEE0_0900u64));
+        let smp = Arc::new(SmpCoordinator::new(1));
+        let npc = 0x1002;
+
+        // RDMSR 0x277 on uninitialized vCPU returns architectural reset PAT value.
+        let rd0 = super::handle_msr_exit(
+            &mut vcpu,
+            0,
+            0x277,
+            false,
+            0,
+            npc,
+            4_000_000_000,
+            4000,
+            &guest_mem,
+            &apic_base,
+            &smp,
+        )
+        .expect("RDMSR 0x277 failed");
+        assert!(matches!(
+            rd0,
+            VmAction::WriteRdmsr {
+                val: 0x0007_0406_0007_0406,
+                next_rip: 0x1002
+            }
+        ));
+
+        // Verify PAT encoding validator accepts reset + Linux PAT and rejects reserved types.
+        assert!(super::is_valid_pat_msr(0x0007_0406_0007_0406));
+        let linux_pat = 0x0407_0506_0007_0106u64;
+        assert!(super::is_valid_pat_msr(linux_pat));
+        assert!(!super::is_valid_pat_msr(0x0002_0406_0007_0106));
+        assert!(!super::is_valid_pat_msr(0x0003_0406_0007_0106));
+        assert!(!super::is_valid_pat_msr(0x0008_0406_0007_0106));
+
+        // Valid WRMSR 0x277 advances RIP cleanly without error.
+        let wr = super::handle_msr_exit(
+            &mut vcpu,
+            0,
+            0x277,
+            true,
+            linux_pat,
+            npc,
+            4_000_000_000,
+            4000,
+            &guest_mem,
+            &apic_base,
+            &smp,
+        )
+        .expect("WRMSR 0x277 failed");
+        assert!(matches!(wr, VmAction::SetRip(0x1002)));
+
+        // Invalid PAT WRMSR is ignored cleanly without aborting the VM.
+        let bad_wr = super::handle_msr_exit(
+            &mut vcpu,
+            0,
+            0x277,
+            true,
+            0x0002_0406_0007_0106u64,
+            npc,
+            4_000_000_000,
+            4000,
+            &guest_mem,
+            &apic_base,
+            &smp,
+        )
+        .expect("invalid WRMSR 0x277 should not abort");
+        assert!(matches!(bad_wr, VmAction::SetRip(0x1002)));
     }
 
     #[test]
