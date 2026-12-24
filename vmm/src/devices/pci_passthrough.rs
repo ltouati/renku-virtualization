@@ -85,6 +85,48 @@ impl PciPassthroughConfig {
     }
 }
 
+/// Dual 32-bit / 64-bit MMIO GPA allocator for passthrough PCIe BARs.
+/// 32-bit BARs are placed strictly below 4 GiB; 64-bit BARs are placed above 4 GiB.
+#[derive(Debug, Clone, Copy)]
+pub struct PciMmioAllocator {
+    pub cursor32: u64,
+    pub limit32: u64,
+    pub cursor64: u64,
+    pub limit64: u64,
+}
+
+impl PciMmioAllocator {
+    #[must_use]
+    pub const fn new(cursor32: u64, limit32: u64, cursor64: u64, limit64: u64) -> Self {
+        Self {
+            cursor32,
+            limit32,
+            cursor64,
+            limit64,
+        }
+    }
+
+    pub fn allocate(&mut self, size: u64, is_64bit: bool) -> Result<u64> {
+        let (cursor, limit) = if is_64bit {
+            (&mut self.cursor64, self.limit64)
+        } else {
+            (&mut self.cursor32, self.limit32.min(0x1_0000_0000))
+        };
+        let gpa = align_up_pow2(*cursor, size).ok_or_else(|| anyhow!("BAR GPA alignment overflow"))?;
+        let end = gpa
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("BAR GPA end overflow"))?;
+        if end > limit {
+            return Err(anyhow!(
+                "{}-bit BAR ({gpa:#x}..{end:#x}) exceeds MMIO limit {limit:#x}",
+                if is_64bit { 64 } else { 32 }
+            ));
+        }
+        *cursor = end;
+        Ok(gpa)
+    }
+}
+
 /// Generic VFIO-lite PCIe passthrough device backed by `HypervisorBackend`.
 pub struct PciPassthroughDevice<B: HypervisorBackend> {
     backend: Arc<B>,
@@ -152,8 +194,8 @@ fn config_byte_is_ro(pos: usize) -> bool {
 }
 
 impl<B: HypervisorBackend> PciPassthroughDevice<B> {
-    /// Attach a host PCIe function via NVMM, allocate guest MMIO BAR GPAs starting
-    /// from `*mmio_cursor`, and map each non-I/O BAR into the guest physical address space.
+    /// Attach a host PCIe function via NVMM, allocate guest MMIO BAR GPAs using `alloc`
+    /// (32-bit BARs below 4 GiB, 64-bit BARs above 4 GiB), and map each non-I/O BAR.
     ///
     /// # Safety
     /// `mach` must be a valid initialized machine handle for `backend`.
@@ -161,8 +203,7 @@ impl<B: HypervisorBackend> PciPassthroughDevice<B> {
         backend: Arc<B>,
         mach: Arc<B::MachineHandle>,
         cfg: PciPassthroughConfig,
-        mmio_cursor: &mut u64,
-        mmio_limit: u64,
+        alloc: &mut PciMmioAllocator,
     ) -> Result<Self> {
         let info = unsafe {
             backend
@@ -174,7 +215,7 @@ impl<B: HypervisorBackend> PciPassthroughDevice<B> {
                     )
                 })?
         };
-        unsafe { Self::from_attached(backend, mach, info, cfg, mmio_cursor, mmio_limit) }
+        unsafe { Self::from_attached(backend, mach, info, cfg, alloc) }
     }
 
     /// Build a `PciPassthroughDevice` from an already-attached `NvmmIocPciAttach` descriptor.
@@ -186,8 +227,7 @@ impl<B: HypervisorBackend> PciPassthroughDevice<B> {
         mach: Arc<B::MachineHandle>,
         info: NvmmIocPciAttach,
         cfg: PciPassthroughConfig,
-        mmio_cursor: &mut u64,
-        mmio_limit: u64,
+        alloc: &mut PciMmioAllocator,
     ) -> Result<Self> {
         let mut config = [0u8; 256];
         write_le16(&mut config, 0x00, info.vendor_id);
@@ -251,23 +291,13 @@ impl<B: HypervisorBackend> PciPassthroughDevice<B> {
             } else {
                 NVMM_MMIO_UC
             };
-            let Some(gpa) = align_up_pow2(*mmio_cursor, bar.size) else {
-                let _ = dev.detach();
-                return Err(anyhow!("BAR{i} GPA alignment overflow"));
+            let gpa = match alloc.allocate(bar.size, is_64bit) {
+                Ok(g) => g,
+                Err(err) => {
+                    let _ = dev.detach();
+                    return Err(err).with_context(|| format!("BAR{i} allocation failed"));
+                }
             };
-            let Some(end_gpa) = gpa.checked_add(bar.size) else {
-                let _ = dev.detach();
-                return Err(anyhow!("BAR{i} GPA end overflow"));
-            };
-            if end_gpa > mmio_limit {
-                let _ = dev.detach();
-                return Err(anyhow!(
-                    "BAR{i} ({:#x}..{:#x}) exceeds MMIO limit {:#x}",
-                    gpa,
-                    end_gpa,
-                    mmio_limit
-                ));
-            }
 
             if let Err(err) = unsafe {
                 dev.backend
@@ -282,7 +312,6 @@ impl<B: HypervisorBackend> PciPassthroughDevice<B> {
                 });
             }
 
-            *mmio_cursor = end_gpa;
             dev.bars[i] = Some(PciBarMapping {
                 bar_idx: i as u8,
                 guest_gpa: gpa,
@@ -652,27 +681,31 @@ mod tests {
         info
     }
 
+    fn test_alloc() -> PciMmioAllocator {
+        PciMmioAllocator::new(0xE800_0000, 0xFE00_0000, 0x2_0000_0000, 0x8_0000_0000)
+    }
+
     #[test]
     fn test_passthrough_bar_mapping_and_sizing() {
         let backend = Arc::new(MockBackend::new());
         let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
-        let mut cursor = 0x1_0000_0000u64;
+        let mut alloc = test_alloc();
         let mut dev = unsafe {
             PciPassthroughDevice::from_attached(
                 backend.clone(),
                 mach,
                 sample_attach_info(),
                 PciPassthroughConfig::new(0, 1, 0, 0),
-                &mut cursor,
-                0x4_0000_0000,
+                &mut alloc,
             )
             .expect("attach failed")
         };
 
         let maps = backend.gpa_mmio_maps.lock().unwrap();
         assert_eq!(maps.len(), 2);
-        assert_eq!(maps[0], (42, 0x1_0000_0000, 0xFB00_0000, 0x0100_0000, NVMM_MMIO_UC));
-        assert_eq!(maps[1], (42, 0x1_1000_0000, 0xC000_0000, 0x1000_0000, NVMM_MMIO_WC));
+        // 32-bit BAR0 placed below 4 GiB (0xE800_0000), 64-bit BAR1 placed above 4 GiB (0x2_0000_0000)
+        assert_eq!(maps[0], (42, 0xE800_0000, 0xFB00_0000, 0x0100_0000, NVMM_MMIO_UC));
+        assert_eq!(maps[1], (42, 0x2_0000_0000, 0xC000_0000, 0x1000_0000, NVMM_MMIO_WC));
         drop(maps);
 
         // BAR0 sizing probe
@@ -680,23 +713,22 @@ mod tests {
         dev.write_config(0x10, 0xFFFF_FFFF, 4, &io_mgr);
         assert_eq!(dev.read_config(0x10, 4), 0xFF00_0000);
         dev.write_config(0x10, 0x2000_0000, 4, &io_mgr);
-        // Immutable BAR keeps original GPA
-        assert_eq!(dev.read_config(0x10, 4), 0x0000_0000);
+        // Immutable BAR keeps original 32-bit GPA
+        assert_eq!(dev.read_config(0x10, 4), 0xE800_0000);
     }
 
     #[test]
     fn test_passthrough_command_and_msi_forwarding() {
         let backend = Arc::new(MockBackend::new());
         let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
-        let mut cursor = 0x1_0000_0000u64;
+        let mut alloc = test_alloc();
         let mut dev = unsafe {
             PciPassthroughDevice::from_attached(
                 backend.clone(),
                 mach,
                 sample_attach_info(),
                 PciPassthroughConfig::new(0, 1, 0, 0),
-                &mut cursor,
-                0x4_0000_0000,
+                &mut alloc,
             )
             .expect("attach failed")
         };
@@ -735,15 +767,14 @@ mod tests {
             cfg.insert((42, 0x51), 0x02);
         }
         let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
-        let mut cursor = 0x1_0000_0000u64;
+        let mut alloc = test_alloc();
         let mut dev = unsafe {
             PciPassthroughDevice::from_attached(
                 backend,
                 mach,
                 sample_attach_info(),
                 PciPassthroughConfig::new(0, 0, 2, 0),
-                &mut cursor,
-                0x4_0000_0000,
+                &mut alloc,
             )
             .expect("attach failed")
         };
@@ -760,15 +791,14 @@ mod tests {
         let backend = Arc::new(MockBackend::new());
         backend.fail_pci_detach.store(true, Ordering::Relaxed);
         let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
-        let mut cursor = 0x1_0000_0000u64;
+        let mut alloc = test_alloc();
         let mut dev = unsafe {
             PciPassthroughDevice::from_attached(
                 backend,
                 mach,
                 sample_attach_info(),
                 PciPassthroughConfig::new(0, 1, 0, 0),
-                &mut cursor,
-                0x4_0000_0000,
+                &mut alloc,
             )
             .expect("attach failed")
         };
