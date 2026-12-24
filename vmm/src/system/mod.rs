@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod gdb;
+pub mod lifecycle;
 pub mod machine;
 pub mod nvmm;
 pub mod vmachine;

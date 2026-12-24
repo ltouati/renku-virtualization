@@ -3,12 +3,15 @@ use crate::system::nvmm::sys::{
     NVMM_EXIT_MWAIT, NVMM_EXIT_RDMSR, NVMM_EXIT_SHUTDOWN, NVMM_EXIT_WRMSR, NVMM_VCPU_CONF_CPUID,
     NVMM_VCPU_EVENT_INTR, NVMM_X64_STATE_ALL, NVMM_X64_STATE_CRS, NVMM_X64_STATE_DRS,
     NVMM_X64_STATE_FPU, NVMM_X64_STATE_GPRS, NVMM_X64_STATE_INTR, NVMM_X64_STATE_MSRS,
-    NVMM_X64_STATE_SEGS, NvmmCpuid, NvmmCpuidSet, NvmmMachine, NvmmVcpu, NvmmVcpuConfCpuid,
-    NvmmVcpuConfCpuidMask, NvmmVcpuConfCpuidUnion, NvmmX64Event, NvmmX64EventUnion, NvmmX64State,
-    nvmm_gpa_map, nvmm_gpa_unmap, nvmm_hva_map, nvmm_hva_unmap, nvmm_machine_destroy,
-    nvmm_vcpu_configure, nvmm_vcpu_create,
-    nvmm_vcpu_destroy, nvmm_vcpu_dump, nvmm_vcpu_getstate, nvmm_vcpu_inject, nvmm_vcpu_run,
-    nvmm_vcpu_setstate,
+    NVMM_X64_STATE_SEGS, NvmmCpuid, NvmmCpuidSet, NvmmIocIommuInfo, NvmmIocPciAttach, NvmmMachine,
+    NvmmVcpu, NvmmVcpuConfCpuid, NvmmVcpuConfCpuidMask, NvmmVcpuConfCpuidUnion, NvmmX64Event,
+    NvmmX64EventUnion, NvmmX64State, nvmm_gpa_map, nvmm_gpa_map_mmio, nvmm_gpa_unmap,
+    nvmm_gpa_unmap_mmio, nvmm_hva_map, nvmm_hva_unmap, nvmm_iommu_capability, nvmm_iommu_info,
+    nvmm_iommu_map, nvmm_iommu_unmap, nvmm_machine_destroy, nvmm_pci_attach, nvmm_pci_check,
+    nvmm_pci_config_read, nvmm_pci_config_write, nvmm_pci_detach, nvmm_pci_msi_map,
+    nvmm_pci_msi_unmap, nvmm_pci_reset, nvmm_pci_set_kdl_fb, nvmm_vcpu_configure,
+    nvmm_vcpu_create, nvmm_vcpu_destroy, nvmm_vcpu_dump, nvmm_vcpu_getstate, nvmm_vcpu_inject,
+    nvmm_vcpu_run, nvmm_vcpu_setstate,
 };
 use crate::system::vmachine::regs;
 use crate::types::VmExit;
@@ -281,6 +284,172 @@ pub trait HypervisorBackend: Send + Sync {
         addr: u64,
         data: u32,
     ) -> Result<()>;
+
+    // --- IOMMU & VFIO-lite PCIe Passthrough ---
+
+    /// Query host IOMMU status (Intel VT-d or AMD-Vi).
+    fn iommu_info(&self) -> Result<NvmmIocIommuInfo> {
+        Err(anyhow!("iommu_info unsupported on this backend"))
+    }
+
+    /// Query host IOMMU kind without reading or acknowledging fault records.
+    fn iommu_capability(&self) -> Result<u32> {
+        Err(anyhow!("iommu_capability unsupported on this backend"))
+    }
+
+    /// Advisory eligibility check for PCIe passthrough; does not reserve the endpoint.
+    fn pci_check(&self, _segment: u16, _bus: u8, _dev: u8, _func: u8) -> Result<()> {
+        Err(anyhow!("pci_check unsupported on this backend"))
+    }
+
+    /// Attach a host PCIe function to the machine's IOMMU domain and return its metadata.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn pci_attach(
+        &self,
+        _mach: &Self::MachineHandle,
+        _segment: u16,
+        _bus: u8,
+        _dev: u8,
+        _func: u8,
+    ) -> Result<NvmmIocPciAttach> {
+        Err(anyhow!("pci_attach unsupported on this backend"))
+    }
+
+    /// Detach a previously attached host PCIe function.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn pci_detach(&self, _mach: &Self::MachineHandle, _pt_handle: u32) -> Result<()> {
+        Err(anyhow!("pci_detach unsupported on this backend"))
+    }
+
+    /// Read 1, 2, or 4 bytes from a passthrough PCIe function's hardware config space.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn pci_config_read(
+        &self,
+        _mach: &Self::MachineHandle,
+        _pt_handle: u32,
+        _offset: u16,
+        _size: u8,
+    ) -> Result<u32> {
+        Err(anyhow!("pci_config_read unsupported on this backend"))
+    }
+
+    /// Write 1, 2, or 4 bytes to a passthrough PCIe function's hardware config space.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn pci_config_write(
+        &self,
+        _mach: &Self::MachineHandle,
+        _pt_handle: u32,
+        _offset: u16,
+        _size: u8,
+        _val: u32,
+    ) -> Result<()> {
+        Err(anyhow!("pci_config_write unsupported on this backend"))
+    }
+
+    /// Perform a PCIe Function Level Reset (FLR) on a passthrough function.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn pci_reset(&self, _mach: &Self::MachineHandle, _pt_handle: u32) -> Result<()> {
+        Err(anyhow!("pci_reset unsupported on this backend"))
+    }
+
+    /// Map a passthrough PCIe function's MSI/MSI-X vector to a guest LAPIC address/data pair.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn pci_msi_map(
+        &self,
+        _mach: &Self::MachineHandle,
+        _pt_handle: u32,
+        _vector_index: u32,
+        _use_msix: bool,
+        _guest_msi_addr: u64,
+        _guest_msi_data: u32,
+    ) -> Result<()> {
+        Err(anyhow!("pci_msi_map unsupported on this backend"))
+    }
+
+    /// Unmap all MSI/MSI-X vectors for a passthrough PCIe function.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn pci_msi_unmap(&self, _mach: &Self::MachineHandle, _pt_handle: u32) -> Result<()> {
+        Err(anyhow!("pci_msi_unmap unsupported on this backend"))
+    }
+
+    /// Register or clear a live linear framebuffer for KDL emergency console takeover.
+    /// # Safety
+    /// Dereferences raw pointers.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pci_set_kdl_fb(
+        &self,
+        _mach: &Self::MachineHandle,
+        _pt_handle: u32,
+        _enable: bool,
+        _bar_index: u32,
+        _bar_offset: u64,
+        _width: u32,
+        _height: u32,
+        _stride: u32,
+        _depth: u32,
+    ) -> Result<()> {
+        Err(anyhow!("pci_set_kdl_fb unsupported on this backend"))
+    }
+
+    /// Map a host physical MMIO range (PCIe BAR) into guest physical memory.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn gpa_map_mmio(
+        &self,
+        _mach: &Self::MachineHandle,
+        _pt_handle: u32,
+        _gpa: u64,
+        _hpa: u64,
+        _size: u64,
+        _memtype: u32,
+    ) -> Result<()> {
+        Err(anyhow!("gpa_map_mmio unsupported on this backend"))
+    }
+
+    /// Unmap a previously mapped MMIO range from guest physical memory.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn gpa_unmap_mmio(
+        &self,
+        _mach: &Self::MachineHandle,
+        _gpa: u64,
+        _size: u64,
+    ) -> Result<()> {
+        Err(anyhow!("gpa_unmap_mmio unsupported on this backend"))
+    }
+
+    /// Map a host virtual memory range into the machine's IOMMU DMA translation table.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn iommu_map(
+        &self,
+        _mach: &Self::MachineHandle,
+        _hva: usize,
+        _gpa: u64,
+        _size: usize,
+        _flags: u32,
+    ) -> Result<()> {
+        Err(anyhow!("iommu_map unsupported on this backend"))
+    }
+
+    /// Unmap a guest physical memory range from the machine's IOMMU DMA translation table.
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn iommu_unmap(
+        &self,
+        _mach: &Self::MachineHandle,
+        _gpa: u64,
+        _size: usize,
+    ) -> Result<()> {
+        Err(anyhow!("iommu_unmap unsupported on this backend"))
+    }
 }
 
 /// Real NVMM backend implementation.
@@ -967,10 +1136,239 @@ impl HypervisorBackend for NvmmBackend {
             Err(io::Error::last_os_error().into())
         }
     }
+
+    fn iommu_info(&self) -> Result<NvmmIocIommuInfo> {
+        let mut info = NvmmIocIommuInfo::default();
+        let ret = unsafe { nvmm_iommu_info(&raw mut info) };
+        if ret == 0 {
+            Ok(info)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    fn iommu_capability(&self) -> Result<u32> {
+        let mut kind = 0u32;
+        let ret = unsafe { nvmm_iommu_capability(&raw mut kind) };
+        if ret == 0 {
+            Ok(kind)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    fn pci_check(&self, segment: u16, bus: u8, dev: u8, func: u8) -> Result<()> {
+        let ret = unsafe { nvmm_pci_check(segment, bus, dev, func) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn pci_attach(
+        &self,
+        mach: &Self::MachineHandle,
+        segment: u16,
+        bus: u8,
+        dev: u8,
+        func: u8,
+    ) -> Result<NvmmIocPciAttach> {
+        let mut info = NvmmIocPciAttach::default();
+        let ret = unsafe { nvmm_pci_attach(mach.as_ptr(), segment, bus, dev, func, &raw mut info) };
+        if ret == 0 {
+            Ok(info)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn pci_detach(&self, mach: &Self::MachineHandle, pt_handle: u32) -> Result<()> {
+        let ret = unsafe { nvmm_pci_detach(mach.as_ptr(), pt_handle) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn pci_config_read(
+        &self,
+        mach: &Self::MachineHandle,
+        pt_handle: u32,
+        offset: u16,
+        size: u8,
+    ) -> Result<u32> {
+        let mut val = 0u32;
+        let ret =
+            unsafe { nvmm_pci_config_read(mach.as_ptr(), pt_handle, offset, size, &raw mut val) };
+        if ret == 0 {
+            Ok(val)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn pci_config_write(
+        &self,
+        mach: &Self::MachineHandle,
+        pt_handle: u32,
+        offset: u16,
+        size: u8,
+        val: u32,
+    ) -> Result<()> {
+        let ret = unsafe { nvmm_pci_config_write(mach.as_ptr(), pt_handle, offset, size, val) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn pci_reset(&self, mach: &Self::MachineHandle, pt_handle: u32) -> Result<()> {
+        let ret = unsafe { nvmm_pci_reset(mach.as_ptr(), pt_handle) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn pci_msi_map(
+        &self,
+        mach: &Self::MachineHandle,
+        pt_handle: u32,
+        vector_index: u32,
+        use_msix: bool,
+        guest_msi_addr: u64,
+        guest_msi_data: u32,
+    ) -> Result<()> {
+        let ret = unsafe {
+            nvmm_pci_msi_map(
+                mach.as_ptr(),
+                pt_handle,
+                vector_index,
+                use_msix,
+                guest_msi_addr,
+                guest_msi_data,
+            )
+        };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn pci_msi_unmap(&self, mach: &Self::MachineHandle, pt_handle: u32) -> Result<()> {
+        let ret = unsafe { nvmm_pci_msi_unmap(mach.as_ptr(), pt_handle) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn pci_set_kdl_fb(
+        &self,
+        mach: &Self::MachineHandle,
+        pt_handle: u32,
+        enable: bool,
+        bar_index: u32,
+        bar_offset: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        depth: u32,
+    ) -> Result<()> {
+        let ret = unsafe {
+            nvmm_pci_set_kdl_fb(
+                mach.as_ptr(),
+                pt_handle,
+                enable,
+                bar_index,
+                bar_offset,
+                width,
+                height,
+                stride,
+                depth,
+            )
+        };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn gpa_map_mmio(
+        &self,
+        mach: &Self::MachineHandle,
+        pt_handle: u32,
+        gpa: u64,
+        hpa: u64,
+        size: u64,
+        memtype: u32,
+    ) -> Result<()> {
+        let ret = unsafe { nvmm_gpa_map_mmio(mach.as_ptr(), pt_handle, gpa, hpa, size, memtype) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn gpa_unmap_mmio(
+        &self,
+        mach: &Self::MachineHandle,
+        gpa: u64,
+        size: u64,
+    ) -> Result<()> {
+        let ret = unsafe { nvmm_gpa_unmap_mmio(mach.as_ptr(), gpa, size) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn iommu_map(
+        &self,
+        mach: &Self::MachineHandle,
+        hva: usize,
+        gpa: u64,
+        size: usize,
+        flags: u32,
+    ) -> Result<()> {
+        let ret = unsafe { nvmm_iommu_map(mach.as_ptr(), hva, gpa, size, flags) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn iommu_unmap(
+        &self,
+        mach: &Self::MachineHandle,
+        gpa: u64,
+        size: usize,
+    ) -> Result<()> {
+        let ret = unsafe { nvmm_iommu_unmap(mach.as_ptr(), gpa, size) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
 }
 
 #[cfg(test)]
 pub type CpuidConfigEntry = (u32, u32, u32, u32, u32);
+#[cfg(test)]
+pub type PciMsiMapEntry = (u32, u32, bool, u64, u32);
+#[cfg(test)]
+pub type GpaMmioMapEntry = (u32, u64, u64, u64, u32);
 
 #[cfg(test)]
 pub struct MockBackend {
@@ -989,6 +1387,19 @@ pub struct MockBackend {
     pub cpuid_del_log: std::sync::Mutex<Vec<CpuidConfigEntry>>,
     pub xcr0_mask: std::sync::atomic::AtomicU64,
     pub vlapic_writes: std::sync::Mutex<Vec<(u64, u64)>>,
+    // PCI passthrough / IOMMU mock state & fault injection
+    pub mock_iommu_info: std::sync::Mutex<NvmmIocIommuInfo>,
+    pub mock_pci_config: std::sync::Mutex<std::collections::HashMap<(u32, u16), u8>>,
+    pub pci_config_writes: std::sync::Mutex<Vec<(u32, u16, u8, u32)>>,
+    pub pci_msi_maps: std::sync::Mutex<Vec<PciMsiMapEntry>>,
+    pub pci_msi_unmaps: std::sync::Mutex<Vec<u32>>,
+    pub pci_detaches: std::sync::Mutex<Vec<u32>>,
+    pub gpa_mmio_maps: std::sync::Mutex<Vec<GpaMmioMapEntry>>,
+    pub gpa_mmio_unmaps: std::sync::Mutex<Vec<(u64, u64)>>,
+    pub iommu_maps: std::sync::Mutex<Vec<(usize, u64, usize, u32)>>,
+    pub iommu_unmaps: std::sync::Mutex<Vec<(u64, usize)>>,
+    pub fail_pci_detach: std::sync::atomic::AtomicBool,
+    pub fail_iommu_unmap: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -1010,6 +1421,18 @@ impl MockBackend {
             cpuid_del_log: std::sync::Mutex::new(Vec::new()),
             xcr0_mask: std::sync::atomic::AtomicU64::new(0x7),
             vlapic_writes: std::sync::Mutex::new(Vec::new()),
+            mock_iommu_info: std::sync::Mutex::new(NvmmIocIommuInfo::default()),
+            mock_pci_config: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pci_config_writes: std::sync::Mutex::new(Vec::new()),
+            pci_msi_maps: std::sync::Mutex::new(Vec::new()),
+            pci_msi_unmaps: std::sync::Mutex::new(Vec::new()),
+            pci_detaches: std::sync::Mutex::new(Vec::new()),
+            gpa_mmio_maps: std::sync::Mutex::new(Vec::new()),
+            gpa_mmio_unmaps: std::sync::Mutex::new(Vec::new()),
+            iommu_maps: std::sync::Mutex::new(Vec::new()),
+            iommu_unmaps: std::sync::Mutex::new(Vec::new()),
+            fail_pci_detach: std::sync::atomic::AtomicBool::new(false),
+            fail_iommu_unmap: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1243,6 +1666,195 @@ impl HypervisorBackend for MockBackend {
             .lock()
             .expect("Poisoned msi_log lock")
             .push((addr, data));
+        Ok(())
+    }
+
+    fn iommu_info(&self) -> Result<NvmmIocIommuInfo> {
+        Ok(*self.mock_iommu_info.lock().expect("Poisoned lock"))
+    }
+
+    fn iommu_capability(&self) -> Result<u32> {
+        Ok(self.mock_iommu_info.lock().expect("Poisoned lock").available)
+    }
+
+    fn pci_check(&self, _segment: u16, _bus: u8, _dev: u8, _func: u8) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn pci_attach(
+        &self,
+        _mach: &Self::MachineHandle,
+        segment: u16,
+        bus: u8,
+        dev: u8,
+        func: u8,
+    ) -> Result<NvmmIocPciAttach> {
+        Ok(NvmmIocPciAttach {
+            segment,
+            bus,
+            dev,
+            func,
+            pt_handle: 1,
+            ..Default::default()
+        })
+    }
+
+    unsafe fn pci_detach(&self, _mach: &Self::MachineHandle, pt_handle: u32) -> Result<()> {
+        self.pci_detaches
+            .lock()
+            .expect("Poisoned lock")
+            .push(pt_handle);
+        if self
+            .fail_pci_detach
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(anyhow!("mock pci_detach failure"));
+        }
+        Ok(())
+    }
+
+    unsafe fn pci_config_read(
+        &self,
+        _mach: &Self::MachineHandle,
+        pt_handle: u32,
+        offset: u16,
+        size: u8,
+    ) -> Result<u32> {
+        let cfg = self.mock_pci_config.lock().expect("Poisoned lock");
+        let mut val = 0u32;
+        for i in 0..u16::from(size).min(4) {
+            let byte = *cfg.get(&(pt_handle, offset.wrapping_add(i))).unwrap_or(&0);
+            val |= u32::from(byte) << (u32::from(i) * 8);
+        }
+        Ok(val)
+    }
+
+    unsafe fn pci_config_write(
+        &self,
+        _mach: &Self::MachineHandle,
+        pt_handle: u32,
+        offset: u16,
+        size: u8,
+        val: u32,
+    ) -> Result<()> {
+        self.pci_config_writes
+            .lock()
+            .expect("Poisoned lock")
+            .push((pt_handle, offset, size, val));
+        let mut cfg = self.mock_pci_config.lock().expect("Poisoned lock");
+        for i in 0..u16::from(size).min(4) {
+            let byte = ((val >> (u32::from(i) * 8)) & 0xFF) as u8;
+            cfg.insert((pt_handle, offset.wrapping_add(i)), byte);
+        }
+        Ok(())
+    }
+
+    unsafe fn pci_reset(&self, _mach: &Self::MachineHandle, _pt_handle: u32) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn pci_msi_map(
+        &self,
+        _mach: &Self::MachineHandle,
+        pt_handle: u32,
+        vector_index: u32,
+        use_msix: bool,
+        guest_msi_addr: u64,
+        guest_msi_data: u32,
+    ) -> Result<()> {
+        self.pci_msi_maps.lock().expect("Poisoned lock").push((
+            pt_handle,
+            vector_index,
+            use_msix,
+            guest_msi_addr,
+            guest_msi_data,
+        ));
+        Ok(())
+    }
+
+    unsafe fn pci_msi_unmap(&self, _mach: &Self::MachineHandle, pt_handle: u32) -> Result<()> {
+        self.pci_msi_unmaps
+            .lock()
+            .expect("Poisoned lock")
+            .push(pt_handle);
+        Ok(())
+    }
+
+    unsafe fn pci_set_kdl_fb(
+        &self,
+        _mach: &Self::MachineHandle,
+        _pt_handle: u32,
+        _enable: bool,
+        _bar_index: u32,
+        _bar_offset: u64,
+        _width: u32,
+        _height: u32,
+        _stride: u32,
+        _depth: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn gpa_map_mmio(
+        &self,
+        _mach: &Self::MachineHandle,
+        pt_handle: u32,
+        gpa: u64,
+        hpa: u64,
+        size: u64,
+        memtype: u32,
+    ) -> Result<()> {
+        self.gpa_mmio_maps
+            .lock()
+            .expect("Poisoned lock")
+            .push((pt_handle, gpa, hpa, size, memtype));
+        Ok(())
+    }
+
+    unsafe fn gpa_unmap_mmio(
+        &self,
+        _mach: &Self::MachineHandle,
+        gpa: u64,
+        size: u64,
+    ) -> Result<()> {
+        self.gpa_mmio_unmaps
+            .lock()
+            .expect("Poisoned lock")
+            .push((gpa, size));
+        Ok(())
+    }
+
+    unsafe fn iommu_map(
+        &self,
+        _mach: &Self::MachineHandle,
+        hva: usize,
+        gpa: u64,
+        size: usize,
+        flags: u32,
+    ) -> Result<()> {
+        self.iommu_maps
+            .lock()
+            .expect("Poisoned lock")
+            .push((hva, gpa, size, flags));
+        Ok(())
+    }
+
+    unsafe fn iommu_unmap(
+        &self,
+        _mach: &Self::MachineHandle,
+        gpa: u64,
+        size: usize,
+    ) -> Result<()> {
+        self.iommu_unmaps
+            .lock()
+            .expect("Poisoned lock")
+            .push((gpa, size));
+        if self
+            .fail_iommu_unmap
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(anyhow!("mock iommu_unmap failure"));
+        }
         Ok(())
     }
 }

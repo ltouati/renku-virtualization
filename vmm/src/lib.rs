@@ -13,7 +13,9 @@
 #![allow(clippy::used_underscore_binding)]
 #![allow(clippy::no_effect_underscore_binding)]
 pub mod devices;
+pub mod host_pci;
 pub mod os;
+pub mod shm_broker;
 pub mod system;
 pub mod telemetry;
 pub mod types;

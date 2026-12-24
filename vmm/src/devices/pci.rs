@@ -13,24 +13,27 @@ pub trait PciDevice: Send + Sync {
 /// Handles Config Space Access (0xCF8, 0xCFC).
 pub struct PciHost {
     config_addr: u32,
-    devices: BTreeMap<u8, Arc<Mutex<dyn PciDevice>>>, // Device ID -> Device
+    devices: BTreeMap<(u8, u8), Arc<Mutex<dyn PciDevice>>>, // (Device ID, Function) -> Device
     io_mgr: Arc<RwLock<IoManager>>,
     isa_bridge: Arc<Mutex<IsaBridge>>,
+    host_bridge: Arc<Mutex<HostBridge>>,
 }
 
 impl PciHost {
     #[must_use]
     pub fn new(io_mgr: Arc<RwLock<IoManager>>) -> Self {
         let isa_bridge = Arc::new(Mutex::new(IsaBridge::new()));
+        let host_bridge = Arc::new(Mutex::new(HostBridge::new()));
         let mut host = Self {
             config_addr: 0,
             devices: BTreeMap::new(),
             io_mgr,
             isa_bridge: isa_bridge.clone(),
+            host_bridge: host_bridge.clone(),
         };
 
         // 00:00.0 Host Bridge
-        host.add_device(0, Arc::new(Mutex::new(HostBridge::new())));
+        host.add_device(0, host_bridge);
 
         // 00:01.0 ISA Bridge
         host.add_device(1, isa_bridge);
@@ -39,7 +42,18 @@ impl PciHost {
     }
 
     pub fn add_device(&mut self, dev_id: u8, device: Arc<Mutex<dyn PciDevice>>) {
-        self.devices.insert(dev_id, device);
+        self.devices.insert((dev_id, 0), device);
+    }
+
+    /// Register a PCI device at a specific `(dev_id, func)` on Bus 0 (e.g. companion HDA at func 1).
+    pub fn add_device_fn(&mut self, dev_id: u8, func: u8, device: Arc<Mutex<dyn PciDevice>>) {
+        self.devices.insert((dev_id, func & 0x7), device);
+    }
+
+    /// Access the Bus 0 Host Bridge (`00:00.0`) for Intel IGD identity / GGC patching.
+    #[must_use]
+    pub fn host_bridge(&self) -> Arc<Mutex<HostBridge>> {
+        self.host_bridge.clone()
     }
 
     #[must_use]
@@ -96,6 +110,30 @@ impl HostBridge {
         ];
         config[..init_vals.len()].copy_from_slice(&init_vals);
         Self { config }
+    }
+
+    /// Override Host Bridge PCI vendor/device/revision/subsystem IDs (used for Intel IGD).
+    pub fn set_identity(
+        &mut self,
+        vendor_id: u16,
+        device_id: u16,
+        revision: u8,
+        subsys_vid: u16,
+        subsys_id: u16,
+    ) {
+        self.config[0x00..0x02].copy_from_slice(&vendor_id.to_le_bytes());
+        self.config[0x02..0x04].copy_from_slice(&device_id.to_le_bytes());
+        self.config[0x08] = revision;
+        self.config[0x2C..0x2E].copy_from_slice(&subsys_vid.to_le_bytes());
+        self.config[0x2E..0x30].copy_from_slice(&subsys_id.to_le_bytes());
+    }
+
+    /// Write a 16-bit register in Host Bridge config space (e.g. Intel IGD GGC at `0x50`).
+    pub fn set_config16(&mut self, offset: u8, val: u16) {
+        let off = usize::from(offset);
+        if off + 2 <= self.config.len() {
+            self.config[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        }
     }
 }
 
@@ -229,12 +267,12 @@ impl MutDevicePio for PciHost {
             let dev = ((self.config_addr >> 11) & 0x1F) as u8;
             let func = ((self.config_addr >> 8) & 0x7) as u8;
 
-            if bus != 0 || func != 0 {
+            if bus != 0 {
                 data.fill(0xFF);
                 return;
             }
 
-            if let Some(device) = self.devices.get(&dev) {
+            if let Some(device) = self.devices.get(&(dev, func)) {
                 let mut guard = device.lock().expect("Poisoned PciDevice lock");
 
                 // Address in Config Space:
@@ -300,11 +338,11 @@ impl MutDevicePio for PciHost {
             let dev = ((self.config_addr >> 11) & 0x1F) as u8;
             let func = ((self.config_addr >> 8) & 0x7) as u8;
 
-            if bus != 0 || func != 0 {
+            if bus != 0 {
                 return;
             }
 
-            if let Some(device) = self.devices.get(&dev) {
+            if let Some(device) = self.devices.get(&(dev, func)) {
                 let mut guard = device.lock().expect("Poisoned PciDevice lock");
 
                 // RMW Logic for robust partial writes

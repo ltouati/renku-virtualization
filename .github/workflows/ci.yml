@@ -115,6 +115,11 @@ jobs:
           S(nvmm_vlapic_read) S(nvmm_vlapic_write) S(nvmm_vlapic_msi)
           S(nvmm_vioapic_read) S(nvmm_vioapic_write) S(nvmm_vioapic_set_irq)
           S(nvmm_vpic_read) S(nvmm_vpic_write) S(nvmm_vpic_set_irq)
+          S(nvmm_iommu_info) S(nvmm_iommu_capability) S(nvmm_pci_check)
+          S(nvmm_pci_attach) S(nvmm_pci_detach) S(nvmm_pci_config_read)
+          S(nvmm_pci_config_write) S(nvmm_pci_reset) S(nvmm_pci_msi_map)
+          S(nvmm_pci_msi_unmap) S(nvmm_pci_set_kdl_fb) S(nvmm_gpa_map_mmio)
+          S(nvmm_gpa_unmap_mmio) S(nvmm_iommu_map) S(nvmm_iommu_unmap)
           EOF
           x86_64-unknown-haiku-gcc -shared -fPIC -Wl,-soname,libnvmm.so \
             -o /tmp/nvmm-stub/libnvmm.so /tmp/nvmm-stub/nvmm_stub.c

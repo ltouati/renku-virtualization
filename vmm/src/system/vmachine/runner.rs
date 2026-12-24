@@ -41,6 +41,7 @@ pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
     pre_run_handler: Box<PreRunHandler<'a, 'b, B>>,
     stats_handler: Option<Box<StatsHandler<'b>>>,
     stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pause_controller: Option<Arc<crate::system::lifecycle::VcpuPauseController>>,
     vmware_tsc_hz: u64,
     consecutive_hlt_timeouts: u32,
     last_unknown_rip: u64,
@@ -93,6 +94,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             pre_run_handler: Box::new(|_| Ok(())),
             stats_handler: None,
             stop_flag: None,
+            pause_controller: None,
             vmware_tsc_hz: 0,
             consecutive_hlt_timeouts: 0,
             last_unknown_rip: 0,
@@ -311,6 +313,15 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     }
 
     #[must_use]
+    pub fn with_pause_controller(
+        mut self,
+        ctrl: Arc<crate::system::lifecycle::VcpuPauseController>,
+    ) -> Self {
+        self.pause_controller = Some(ctrl);
+        self
+    }
+
+    #[must_use]
     pub fn on_monitor<F>(mut self, handler: F) -> Self
     where
         F: FnMut(u64) -> Result<VmAction> + 'b,
@@ -395,6 +406,12 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
 
     pub fn step(&mut self) -> Result<Option<VmExit>> {
         use log::error;
+
+        if let Some(ref pause) = self.pause_controller {
+            let fallback_stop = std::sync::atomic::AtomicBool::new(false);
+            let stop_ref = self.stop_flag.as_deref().unwrap_or(&fallback_stop);
+            pause.wait_while_paused(stop_ref, std::time::Duration::from_millis(250));
+        }
 
         if self.is_stopped() {
             return Ok(Some(VmExit::Shutdown));

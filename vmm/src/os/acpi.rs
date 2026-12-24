@@ -405,7 +405,46 @@ const S5_AML: &[u8] = &[
     0x00,                         // ZeroOp (Reserved)
 ];
 
+/// Patch the guest PCI BDF (`PCIBus`, `PCIDevice`, `PCIFunc`) inside an AMD ACPI `VFCT`
+/// VBIOS table and recompute its ACPI checksum byte at offset 9.
+pub fn patch_vfct_bdf(
+    vfct: &mut [u8],
+    guest_bus: u8,
+    guest_dev: u8,
+    guest_func: u8,
+) -> anyhow::Result<()> {
+    if vfct.len() < 76 || &vfct[0..4] != b"VFCT" {
+        anyhow::bail!("invalid ACPI VFCT table (missing signature or length < 76)");
+    }
+    let tbl_len = u32::from_le_bytes([vfct[4], vfct[5], vfct[6], vfct[7]]) as usize;
+    if tbl_len < 76 || tbl_len > vfct.len() {
+        anyhow::bail!("invalid ACPI VFCT header length {tbl_len}");
+    }
+    // ACPI VFCT header: VBIOSImageOffset sits at offset 52 (typically 0x4C)
+    let vbios_off = u32::from_le_bytes([vfct[52], vfct[53], vfct[54], vfct[55]]) as usize;
+    if vbios_off < 56 || vbios_off > tbl_len || tbl_len - vbios_off < 28 {
+        anyhow::bail!("invalid ACPI VFCT VBIOSImageOffset {vbios_off:#x}");
+    }
+    vfct[vbios_off..vbios_off + 4].copy_from_slice(&u32::from(guest_bus).to_le_bytes());
+    vfct[vbios_off + 4..vbios_off + 8].copy_from_slice(&u32::from(guest_dev).to_le_bytes());
+    vfct[vbios_off + 8..vbios_off + 12].copy_from_slice(&u32::from(guest_func).to_le_bytes());
+    vfct[9] = 0;
+    vfct[9] = compute_checksum(&vfct[..tbl_len]);
+    Ok(())
+}
+
 pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow::Result<u64> {
+    write_acpi_tables_with_extra(mem, base_addr, cpus, &[])
+}
+
+/// Write standard ACPI tables (DSDT, MADT, FADT, XSDT, RSDP) plus any optional extra
+/// SDT tables (such as AMD `VFCT` VBIOS) linked into the XSDT.
+pub fn write_acpi_tables_with_extra(
+    mem: &GuestMemoryMmap,
+    base_addr: u64,
+    cpus: u8,
+    extra_tables: &[&[u8]],
+) -> anyhow::Result<u64> {
     let mut current_addr = base_addr;
 
     // 1. DSDT — contains AML for COM1, PS/2, PCI0, RTC0, and _S5_.
@@ -636,11 +675,38 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
     current_addr += fadt_bytes.len() as u64;
     current_addr = (current_addr + 15) & !15; // Align 16
 
-    // 4. XSDT
+    // 4. Optional extra ACPI SDT tables (e.g. AMD VFCT VBIOS)
+    let mut extra_addrs = Vec::with_capacity(extra_tables.len());
+    for (idx, table) in extra_tables.iter().enumerate() {
+        if table.len() < mem::size_of::<AcpiHeader>() {
+            anyhow::bail!("extra ACPI table #{idx} shorter than 36-byte header");
+        }
+        let tbl_len = u32::from_le_bytes([table[4], table[5], table[6], table[7]]) as usize;
+        if tbl_len < mem::size_of::<AcpiHeader>() || tbl_len > table.len() {
+            anyhow::bail!("extra ACPI table #{idx} has invalid length {tbl_len}");
+        }
+        let tbl_addr = current_addr;
+        let next_addr = tbl_addr
+            .checked_add(tbl_len as u64)
+            .ok_or_else(|| anyhow::anyhow!("extra ACPI table #{idx} address overflow"))?;
+        if base_addr < 0x10_0000 && next_addr >= 0xF_FC00 {
+            anyhow::bail!(
+                "extra ACPI table #{idx} ({tbl_len} bytes at {tbl_addr:#x}) would overflow 0xE0000..0x100000 ACPI window"
+            );
+        }
+        mem.write_slice(&table[..tbl_len], GuestAddress(tbl_addr))?;
+        extra_addrs.push(tbl_addr);
+        current_addr = (next_addr + 15) & !15; // Align 16
+    }
+
+    // 5. XSDT
     let xsdt_addr = current_addr;
     let mut xsdt_data = Vec::new();
     xsdt_data.extend_from_slice(fadt_addr.as_bytes());
     xsdt_data.extend_from_slice(madt_addr.as_bytes());
+    for addr in extra_addrs {
+        xsdt_data.extend_from_slice(addr.as_bytes());
+    }
 
     let xsdt_header = AcpiHeader {
         signature: *b"XSDT",
@@ -762,5 +828,37 @@ mod tests {
         let mut sig = [0u8; 4];
         mem.read_slice(&mut sig, GuestAddress(0x9FC00)).unwrap();
         assert_eq!(&sig, b"_MP_");
+    }
+
+    #[test]
+    fn test_patch_vfct_bdf_and_inject_extra_acpi_table() {
+        let mut vfct = vec![0u8; 128];
+        vfct[0..4].copy_from_slice(b"VFCT");
+        vfct[4..8].copy_from_slice(&128u32.to_le_bytes());
+        // VBIOSImageOffset = 0x4C (76)
+        vfct[52..56].copy_from_slice(&76u32.to_le_bytes());
+        patch_vfct_bdf(&mut vfct, 0, 2, 0).unwrap();
+
+        assert_eq!(u32::from_le_bytes(vfct[76..80].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(vfct[80..84].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(vfct[84..88].try_into().unwrap()), 0);
+        assert_eq!(vfct.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 * 1024 * 1024)]).unwrap();
+        let rsdp_addr = write_acpi_tables_with_extra(&mem, 0xE0000, 2, &[&vfct]).unwrap();
+        let rsdp: Rsdp = mem.read_obj(GuestAddress(rsdp_addr)).unwrap();
+        let xsdt_hdr: AcpiHeader = mem.read_obj(GuestAddress(rsdp.xsdt_addr)).unwrap();
+        let xsdt_len = xsdt_hdr.length as usize;
+        // 36-byte header + 3 entries (FADT, MADT, VFCT) = 60 bytes
+        assert_eq!(xsdt_len, 36 + 3 * 8);
+
+        let vfct_gpa: u64 = mem
+            .read_obj(GuestAddress(rsdp.xsdt_addr + 36 + 16))
+            .unwrap();
+        let mut read_back = vec![0u8; 128];
+        mem.read_slice(&mut read_back, GuestAddress(vfct_gpa))
+            .unwrap();
+        assert_eq!(&read_back[0..4], b"VFCT");
+        assert_eq!(read_back.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
     }
 }

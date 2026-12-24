@@ -5,6 +5,7 @@ pub mod ioapic;
 pub mod ivshmem;
 pub mod lapic;
 pub mod pci;
+pub mod pci_passthrough;
 pub mod pic;
 pub mod pit;
 pub mod rtc;

@@ -120,6 +120,16 @@ const VIRTIO_GPU_IRQ: u8 = PCI_IRQ_GPU;
 const VIRTIO_GPU_SLOT: u8 = PCI_SLOT_GPU;
 const VIRTIO_GPU_MMIO_BAR0: u32 = 0xE003_0000;
 
+/// Custom PCI device registered on Bus 0 by external callers (e.g. `PciPassthroughDevice`
+/// or a custom virtual device such as `gpu_microvm`'s Venus PCI device).
+pub struct ExtraPciDevice {
+    pub slot: u8,
+    pub func: u8,
+    pub device: Arc<Mutex<dyn crate::devices::pci::PciDevice>>,
+    /// Optional MMIO BAR `(gpa, size, handler)` to register in `IoManager`.
+    pub mmio: Option<(u64, u64, Arc<dyn vm_device::DeviceMmio + Send + Sync>)>,
+}
+
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
     pub cmdline: String,
@@ -140,6 +150,9 @@ pub struct Linux64Guest {
     pub enable_gpu: bool,
     pub gui_shm_info: Option<PathBuf>,
     pub telemetry: Option<Arc<VmmTelemetry>>,
+    pub extra_pci_devices: Vec<ExtraPciDevice>,
+    pub extra_acpi_tables: Vec<Vec<u8>>,
+    pub pause_controller: Option<Arc<crate::system::lifecycle::VcpuPauseController>>,
 }
 
 impl Linux64Guest {
@@ -171,7 +184,31 @@ impl Linux64Guest {
             enable_gpu: false,
             gui_shm_info: None,
             telemetry: None,
+            extra_pci_devices: Vec::new(),
+            extra_acpi_tables: Vec::new(),
+            pause_controller: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_extra_pci_device(mut self, device: ExtraPciDevice) -> Self {
+        self.extra_pci_devices.push(device);
+        self
+    }
+
+    #[must_use]
+    pub fn with_extra_acpi_table(mut self, table: Vec<u8>) -> Self {
+        self.extra_acpi_tables.push(table);
+        self
+    }
+
+    #[must_use]
+    pub fn with_pause_controller(
+        mut self,
+        ctrl: Arc<crate::system::lifecycle::VcpuPauseController>,
+    ) -> Self {
+        self.pause_controller = Some(ctrl);
+        self
     }
 
     #[must_use]
@@ -499,7 +536,13 @@ impl Linux64Guest {
         add_e820_entry(&mut params, HIMEM_START, mem_size - HIMEM_START, 1);
 
         // Write ACPI Tables at 0xE0000 (BIOS/ACPI Area)
-        let rsdp_addr = crate::os::acpi::write_acpi_tables(guest_mem, 0xE0000, self.num_cpus)
+        let extra_slices: Vec<&[u8]> = self.extra_acpi_tables.iter().map(Vec::as_slice).collect();
+        let rsdp_addr = crate::os::acpi::write_acpi_tables_with_extra(
+            guest_mem,
+            0xE0000,
+            self.num_cpus,
+            &extra_slices,
+        )
             .map_err(|e| io::Error::other(format!("Failed to write ACPI tables: {e:?}")))?;
         params.acpi_rsdp_addr = rsdp_addr;
 
@@ -1438,6 +1481,28 @@ impl Linux64Guest {
                     .context("VirtIO-GPU Modern PCI MMIO")?;
             }
 
+            // Register caller-provided extra PCI devices (e.g. PCI passthrough / Venus device)
+            for extra in &self.extra_pci_devices {
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device_fn(extra.slot, extra.func, extra.device.clone());
+                if let Some((gpa, size, ref handler)) = extra.mmio {
+                    device_mgr
+                        .register_mmio(
+                            MmioRange::new(MmioAddress(gpa), size)
+                                .map_err(|e| anyhow!("Invalid extra PCI MMIO range: {e:?}"))?,
+                            handler.clone(),
+                        )
+                        .with_context(|| {
+                            format!(
+                                "Register extra PCI MMIO for {:02x}.{} at {gpa:#x} ({size:#x})",
+                                extra.slot, extra.func
+                            )
+                        })?;
+                }
+            }
+
             // Add IOAPIC (Always)
             // ioapic initialized earlier
             device_mgr
@@ -1723,6 +1788,7 @@ impl Linux64Guest {
                 let ap_device_mgr = device_mgr_shared.clone();
                 let ap_guest_mem = guest_mem.clone();
                 let ap_telemetry = self.telemetry.clone();
+                let ap_pause = self.pause_controller.clone();
                 let sig_set = set;
 
                 thread::Builder::new()
@@ -1745,6 +1811,7 @@ impl Linux64Guest {
                             &ap_shutdown,
                             &ap_reset_evt,
                             ap_telemetry,
+                            ap_pause,
                         ) {
                             error!("AP vCPU {ap_id} fatal error: {e}");
                             ap_shutdown.store(true, Ordering::SeqCst);
@@ -1771,7 +1838,11 @@ impl Linux64Guest {
 
             let mut runner = VcpuRunner::new(bsp)
                 .with_vmware_tsc_hz(host_tsc_hz)
-                .with_stop_flag(shutdown_flag.clone())
+                .with_stop_flag(shutdown_flag.clone());
+            if let Some(ref pause) = self.pause_controller {
+                runner = runner.with_pause_controller(pause.clone());
+            }
+            let mut runner = runner
                 .on_msr(move |vcpu, msr, is_write, val, npc| {
                     handle_msr_exit(
                         vcpu,
@@ -2485,6 +2556,7 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
     shutdown_flag: &Arc<AtomicBool>,
     reset_evt: &Arc<AtomicBool>,
     telemetry: Option<Arc<VmmTelemetry>>,
+    pause_controller: Option<Arc<crate::system::lifecycle::VcpuPauseController>>,
 ) -> anyhow::Result<()> {
     let ap_id = ap.id();
     // IA32_APIC_BASE: enabled (bit 11), BSP bit 8 = 0 for APs
@@ -2516,7 +2588,11 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
 
         let mut runner = VcpuRunner::new(ap)
             .with_vmware_tsc_hz(host_tsc_hz)
-            .with_stop_flag(shutdown_flag.clone())
+            .with_stop_flag(shutdown_flag.clone());
+        if let Some(ref pause) = pause_controller {
+            runner = runner.with_pause_controller(pause.clone());
+        }
+        let mut runner = runner
             .on_msr(move |vcpu, msr, is_write, val, npc| {
                 handle_msr_exit(
                     vcpu,
