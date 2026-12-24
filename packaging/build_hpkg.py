@@ -42,6 +42,7 @@ urls {{
 provides {{
 \trenku_virtualization = {version}
 \tcmd:vmm_cli = {version}
+\tlib:libvirtualization = {version}
 }}
 requires {{
 \thaiku >= r1~beta5
@@ -95,6 +96,9 @@ def main() -> None:
     vmm_cli = KIT_ROOT / "target/x86_64-unknown-haiku/release/vmm-cli"
     if not vmm_cli.is_file():
         sys.exit(f"ERROR: missing required binary '{vmm_cli}'")
+    libvirt = KIT_ROOT / "target/x86_64-unknown-haiku/release/libvirtualization.so"
+    if not libvirt.is_file():
+        sys.exit(f"ERROR: missing required shared library '{libvirt}'")
 
     with tempfile.TemporaryDirectory(prefix="renku-virt-hpkg-") as tmp:
         stage = Path(tmp)
@@ -102,6 +106,21 @@ def main() -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(vmm_cli, dst)
         dst.chmod(0o755)
+
+        lib_dst = stage / "lib/libvirtualization.so"
+        lib_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(libvirt, lib_dst)
+        lib_dst.chmod(0o755)
+
+        hdr_src = KIT_ROOT / "include/virtualization"
+        hdr_dst = stage / "develop/headers/os/virtualization"
+        hdr_dst.mkdir(parents=True, exist_ok=True)
+        for hdr in ("virtualization_c.h", "VirtualMachine.h"):
+            src = hdr_src / hdr
+            if not src.is_file():
+                sys.exit(f"ERROR: missing required header '{src}'")
+            shutil.copy2(src, hdr_dst / hdr)
+            (hdr_dst / hdr).chmod(0o644)
 
         (stage / ".PackageInfo").write_text(
             PACKAGE_INFO_TEMPLATE.format(version=args.version)

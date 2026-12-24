@@ -50,7 +50,7 @@ jobs:
         run: cargo test --workspace -- --nocapture
 
       - name: Run Clippy
-        run: cargo clippy -p renku-shm -p qcow2 -p vmm -p vmm-cli --no-deps --all-targets -- -D warnings
+        run: cargo clippy -p renku-shm -p qcow2 -p vmm -p vmm-cli -p virtualization-ffi --no-deps --all-targets -- -D warnings
 
   package-renku-x86_64:
     name: Build & Publish RenkuOS x86_64 .hpkg
@@ -99,7 +99,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" component add rust-src
 
-      - name: Cross-compile vmm-cli for RenkuOS x86_64
+      - name: Cross-compile vmm-cli & libvirtualization.so for RenkuOS x86_64
         env:
           RENKU_SYSROOT: /system
         run: |
@@ -128,6 +128,11 @@ jobs:
             cargo build --release -Z build-std=std,panic_abort \
               --target x86_64-unknown-haiku \
               -p vmm-cli --bins
+
+          RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-B/system/develop/lib -C link-arg=-L/tmp/nvmm-stub -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib -C link-arg=-Wl,-soname,libvirtualization.so -C link-arg=-lnvmm -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
+            cargo build --release -Z build-std=std,panic_abort \
+              --target x86_64-unknown-haiku \
+              -p virtualization-ffi
 
       - name: Package RenkuOS .hpkg & SHA-256 checksum
         env:

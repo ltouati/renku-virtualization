@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "virtualization-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "C/C++ FFI shared library (libvirtualization.so) for the Renku Virtualization Kit"
+
+[lib]
+name = "virtualization"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1.0"
+libc = "0.2"
+log = "0.4"
+vm-memory = "0.18"
+vmm = { path = "../vmm" }

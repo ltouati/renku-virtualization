@@ -1257,6 +1257,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtualization-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc 0.2.182",
+ "log",
+ "vm-memory",
+ "vmm",
+]
+
+[[package]]
 name = "vm-device"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
