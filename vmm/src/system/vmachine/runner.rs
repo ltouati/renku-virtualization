@@ -132,11 +132,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                     val |= u64::from(*byte) << (i * 8);
                 }
 
-                let mask = if op_size >= 8 {
-                    0xffff_ffff_ffff_ffff
-                } else {
-                    (1u64 << (op_size * 8)) - 1
-                };
+                let mask = regs::pio_in_rax_mask(op_size);
 
                 Ok(VmAction::WriteRegMasked {
                     reg: regs::GPR_RAX,
@@ -165,8 +161,19 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
 
     fn create_msr_handler() -> Box<MsrHandler<'a, 'b, B>> {
         Box::new(|_vcpu, msr, is_write, _, npc| {
-            info!("Unhandled MSR Exit: msr={msr:#x}, is_write={is_write}");
-            Ok(VmAction::SetRip(npc))
+            static DEFAULT_MSR_WARNS: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if DEFAULT_MSR_WARNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                info!("Unhandled MSR Exit: msr={msr:#x}, is_write={is_write}");
+            }
+            if is_write {
+                Ok(VmAction::SetRip(npc))
+            } else {
+                Ok(VmAction::WriteRdmsr {
+                    val: 0,
+                    next_rip: npc,
+                })
+            }
         })
     }
 
@@ -181,10 +188,18 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             let mut decoder = Decoder::with_ip(64, inst_slice, 0, DecoderOptions::NONE);
             let instruction = decoder.iter().next();
             let size = instruction.map_or(4, |i| i.memory_size().size());
+            // CRITICAL FIX: Use actual decoded length, not the 'fetched length' (buffer size) from NVMM.
+            // NVMM often returns 15 (max size). If we advance 15 for a 3-byte valid instruction, we skip code.
+            let advance = instruction.map_or(u64::from(inst_len), |i| i.len() as u64);
             if !matches!(size, 1 | 2 | 4 | 8) {
-                return Err(anyhow!(
-                    "Unsupported MMIO access width {size} at GPA {gpa:#x}"
-                ));
+                static UNSUPPORTED_WIDTH_WARNS: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if UNSUPPORTED_WIDTH_WARNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    log::warn!(
+                        "MMIO: ignoring unsupported access width {size} at GPA {gpa:#x}; advancing RIP by {advance}"
+                    );
+                }
+                return Ok(VmAction::AdvanceRip(advance.max(1)));
             }
             let (reg, mask, shift) = instruction
                 .and_then(|i| {
@@ -195,10 +210,6 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                     }
                 })
                 .unwrap_or((regs::GPR_RAX, u64::MAX, 0));
-
-            // CRITICAL FIX: Use actual decoded length, not the 'fetched length' (buffer size) from NVMM.
-            // NVMM often returns 15 (max size). If we advance 15 for a 3-byte valid instruction, we skip code.
-            let advance = instruction.map_or(u64::from(inst_len), |i| i.len() as u64);
 
             log::debug!(
                 "MMIO: gpa={gpa:#x}, is_write={is_write}, size={size}, reg={reg}, advance={advance} (NVMM said {inst_len})"
@@ -847,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn test_runner_mmio_unsupported_width_returns_err() {
+    fn test_runner_mmio_unsupported_width_advances_rip_without_aborting() {
         let backend = Arc::new(MockBackend::new());
         let test_machine = Machine::new(
             unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
@@ -857,16 +868,16 @@ mod tests {
         let device_mgr = Arc::new(RwLock::new(vm_device::device_manager::IoManager::new()));
         let mut handler = VcpuRunner::<MockBackend>::create_memory_handler(device_mgr);
 
-        // `movaps xmm0, [rbx]` -> 0F 28 03 (16-byte access; must return Err, not panic)
+        // `movaps xmm0, [rbx]` -> 0F 28 03 (16-byte access; must advance RIP safely, not abort VM)
         let mut inst_bytes = [0u8; 15];
         inst_bytes[..3].copy_from_slice(&[0x0F, 0x28, 0x03]);
-        let res = handler(&mut vcpu, 0xFEE0_0000, false, 3, inst_bytes, 0);
-        assert!(res.is_err());
+        let res = handler(&mut vcpu, 0xFEE0_0000, false, 3, inst_bytes, 0).expect("must not abort");
+        assert!(matches!(res, VmAction::AdvanceRip(3)));
 
-        // `nop` -> 90 (0-byte memory size; must return Err, not panic)
+        // `nop` -> 90 (0-byte memory size; must advance RIP safely, not abort VM)
         inst_bytes[0] = 0x90;
-        let res0 = handler(&mut vcpu, 0xFEE0_0000, false, 1, inst_bytes, 0);
-        assert!(res0.is_err());
+        let res0 = handler(&mut vcpu, 0xFEE0_0000, false, 1, inst_bytes, 0).expect("must not abort");
+        assert!(matches!(res0, VmAction::AdvanceRip(1)));
     }
 
     #[test]

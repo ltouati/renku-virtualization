@@ -127,7 +127,7 @@ struct Args {
 }
 
 struct TuiLogger {
-    tx: mpsc::Sender<UiEvent>,
+    tx: mpsc::SyncSender<UiEvent>,
 }
 
 impl log::Log for TuiLogger {
@@ -137,7 +137,7 @@ impl log::Log for TuiLogger {
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            let _ = self.tx.send(UiEvent::Log(format!("{}", record.args())));
+            let _ = self.tx.try_send(UiEvent::Log(format!("{}", record.args())));
         }
     }
 
@@ -147,7 +147,7 @@ impl log::Log for TuiLogger {
 const MAX_CONSOLE_LINE_BYTES: usize = 4096;
 
 struct ConsoleWriter {
-    tx: mpsc::Sender<UiEvent>,
+    tx: mpsc::SyncSender<UiEvent>,
     local_buffer: String,
 }
 
@@ -155,7 +155,7 @@ impl ConsoleWriter {
     fn push_capped(&mut self, ch: char) {
         if self.local_buffer.len() >= MAX_CONSOLE_LINE_BYTES {
             let line = std::mem::take(&mut self.local_buffer);
-            let _ = self.tx.send(UiEvent::Log(line));
+            let _ = self.tx.try_send(UiEvent::Log(line));
         }
         self.local_buffer.push(ch);
     }
@@ -166,7 +166,7 @@ impl Write for ConsoleWriter {
         for &b in buf {
             if b == b'\n' {
                 let line = std::mem::take(&mut self.local_buffer);
-                let _ = self.tx.send(UiEvent::Log(line));
+                let _ = self.tx.try_send(UiEvent::Log(line));
             } else if b == b'\r' {
                 // Ignore CR
             } else if b == b'\t' {
@@ -185,7 +185,7 @@ impl Write for ConsoleWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.local_buffer.is_empty() {
             let line = std::mem::take(&mut self.local_buffer);
-            let _ = self.tx.send(UiEvent::Log(line));
+            let _ = self.tx.try_send(UiEvent::Log(line));
         }
         Ok(())
     }
@@ -401,8 +401,11 @@ fn main() -> anyhow::Result<()> {
 
     // START THE GUEST
     if args.debug {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(4096);
         let (tx_input, rx_input) = mpsc::channel();
+        let tui_injector = vcpus[0].injector();
+        let tui_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        guest = guest.with_shutdown_flag(tui_shutdown.clone());
 
         // Install TUI Logger
         let logger_tx = tx.clone();
@@ -417,10 +420,12 @@ fn main() -> anyhow::Result<()> {
         // Spawn UI Thread
         std::thread::spawn(move || {
             if let Err(_e) = run_tui(&rx, &tx_input) {
-                // If TUI fails, we just exit the thread
+                // If TUI fails, trigger clean VM shutdown
             }
-            // Use _exit to skip cleanup that might hang on blocked threads
-            unsafe { libc::_exit(0) };
+            // Request clean VM teardown so Machine::drop and QCOW2 flushes run.
+            tui_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tui_injector.stop();
+            unsafe { libc::raise(libc::SIGINT) };
         });
 
         let tx_stats = tx.clone();
@@ -437,15 +442,15 @@ fn main() -> anyhow::Result<()> {
                     log::debug!("VMM HEARTBEAT: 10000 exits handled");
                     for (k, v) in local_exits.drain() {
                         log::debug!("  Exit: {k} count: {v}");
-                        let _ = tx_stats.send(UiEvent::Exit(k, v));
+                        let _ = tx_stats.try_send(UiEvent::Exit(k, v));
                     }
                     local_count = 0;
                 }
             }
             vmm::system::vmachine::runner::VmStatsEvent::Halted(is_halted) => {
-                let _ = tx_stats.send(UiEvent::Halted(is_halted));
+                let _ = tx_stats.try_send(UiEvent::Halted(is_halted));
                 for (k, v) in local_exits.drain() {
-                    let _ = tx_stats.send(UiEvent::Exit(k, v));
+                    let _ = tx_stats.try_send(UiEvent::Exit(k, v));
                 }
                 local_count = 0;
             }
@@ -499,7 +504,7 @@ mod tests {
 
     #[test]
     fn test_console_writer_caps_line_buffer_on_1mib_without_newline() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(4096);
         let mut writer = ConsoleWriter {
             tx,
             local_buffer: String::new(),

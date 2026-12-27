@@ -822,10 +822,23 @@ impl FsServerState {
             return build_error_reply(unique, LINUX_EBADF);
         };
         let to_read = (rd_in.size as usize).min(MAX_IO_BYTES);
-        let mut buf = vec![0u8; to_read];
-        match file.read_at(&mut buf, rd_in.offset) {
-            Ok(n) => build_ok_reply(unique, &buf[..n]),
-            Err(e) => build_error_reply(unique, io_err_to_linux_errno(&e)),
+        let hdr_len = std::mem::size_of::<crate::devices::virtio::fuse_proto::FuseOutHeader>();
+        let mut reply = vec![0u8; hdr_len + to_read];
+        loop {
+            match file.read_at(&mut reply[hdr_len..], rd_in.offset) {
+                Ok(n) => {
+                    reply.truncate(hdr_len + n);
+                    let hdr = crate::devices::virtio::fuse_proto::FuseOutHeader {
+                        len: reply.len() as u32,
+                        error: 0,
+                        unique,
+                    };
+                    reply[..hdr_len].copy_from_slice(hdr.as_bytes());
+                    return reply;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return build_error_reply(unique, io_err_to_linux_errno(&e)),
+            }
         }
     }
 
@@ -837,15 +850,18 @@ impl FsServerState {
             return build_error_reply(unique, LINUX_EBADF);
         };
         let to_write = (wr_in.size as usize).min(data.len()).min(MAX_IO_BYTES);
-        match file.write_at(&data[..to_write], wr_in.offset) {
-            Ok(n) => {
-                let out = FuseWriteOut {
-                    size: n as u32,
-                    padding: 0,
-                };
-                build_ok_reply(unique, out.as_bytes())
+        loop {
+            match file.write_at(&data[..to_write], wr_in.offset) {
+                Ok(n) => {
+                    let out = FuseWriteOut {
+                        size: n as u32,
+                        padding: 0,
+                    };
+                    return build_ok_reply(unique, out.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return build_error_reply(unique, io_err_to_linux_errno(&e)),
             }
-            Err(e) => build_error_reply(unique, io_err_to_linux_errno(&e)),
         }
     }
 

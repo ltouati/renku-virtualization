@@ -57,6 +57,18 @@ pub fn reg_to_gpr(reg: iced_x86::Register) -> usize {
     }
 }
 
+/// Return the `RAX` write mask for an x86 `IN` instruction of `op_size` bytes.
+/// In 64-bit mode, 32-bit `IN EAX, DX` zero-extends into the upper 32 bits of `RAX`,
+/// so `op_size >= 4` overwrites all 64 bits (`u64::MAX`).
+#[must_use]
+pub const fn pio_in_rax_mask(op_size: u8) -> u64 {
+    match op_size {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        _ => u64::MAX,
+    }
+}
+
 /// Return `(gpr_index, bitmask, bit_shift)` for writing a value into `reg`.
 /// High-byte registers (`AH`/`CH`/`DH`/`BH`) use mask `0xFF00` and shift `8`.
 /// 32-bit and 64-bit registers use `u64::MAX` (x86-64 zero-extends 32-bit writes).
@@ -319,5 +331,13 @@ mod tests {
         assert!(data.contains(SegmentAttributes::PRESENT));
         assert!(!data.contains(SegmentAttributes::EXECUTABLE));
         assert!(data.contains(SegmentAttributes::RW));
+    }
+
+    #[test]
+    fn test_pio_in_rax_mask_zero_extends_32bit() {
+        assert_eq!(pio_in_rax_mask(1), 0xFF);
+        assert_eq!(pio_in_rax_mask(2), 0xFFFF);
+        assert_eq!(pio_in_rax_mask(4), u64::MAX);
+        assert_eq!(pio_in_rax_mask(8), u64::MAX);
     }
 }

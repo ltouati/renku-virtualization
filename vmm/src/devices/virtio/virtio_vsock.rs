@@ -378,8 +378,15 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
     }
 
     fn deliver_rx_locked(state: &mut SharedVsockState<B>, mem: &GuestMemoryMmap) -> bool {
+        let max_chains = state
+            .config
+            .queues
+            .get(VSOCK_VQ_RX)
+            .map(|q| usize::from(q.size()).max(1))
+            .unwrap_or(1);
         let mut used_any = false;
-        while !state.rx_pending.is_empty() {
+        let mut delivered = 0usize;
+        while !state.rx_pending.is_empty() && delivered < max_chains {
             let Some(queue) = state.config.queues.get_mut(VSOCK_VQ_RX) else {
                 break;
             };
@@ -389,6 +396,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             let Some(chain) = queue.iter(mem).ok().and_then(|mut it| it.next()) else {
                 break;
             };
+            delivered += 1;
 
             let mut pkt = state.rx_pending.pop_front().expect("checked non-empty");
             let head_index = chain.head_index();

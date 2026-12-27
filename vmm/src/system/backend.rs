@@ -1400,6 +1400,7 @@ pub struct MockBackend {
     pub iommu_unmaps: std::sync::Mutex<Vec<(u64, usize)>>,
     pub fail_pci_detach: std::sync::atomic::AtomicBool,
     pub fail_iommu_unmap: std::sync::atomic::AtomicBool,
+    pub machine_destroys: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -1433,6 +1434,7 @@ impl MockBackend {
             iommu_unmaps: std::sync::Mutex::new(Vec::new()),
             fail_pci_detach: std::sync::atomic::AtomicBool::new(false),
             fail_iommu_unmap: std::sync::atomic::AtomicBool::new(false),
+            machine_destroys: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1457,6 +1459,8 @@ impl HypervisorBackend for MockBackend {
     }
 
     unsafe fn machine_destroy(&self, _mach: &Self::MachineHandle) -> i32 {
+        self.machine_destroys
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         0
     }
     unsafe fn hva_map(&self, _mach: &Self::MachineHandle, _hva: usize, _size: usize) -> i32 {

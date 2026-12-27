@@ -720,7 +720,9 @@ impl Qcow2Image {
             });
 
         if !has_other_live {
-            // Completely empty refcount block at the tail: drop it from the refcount table.
+            // Completely empty refcount block at the tail: drop it from the refcount table
+            // and prune any cached free clusters it covered so compaction never allocates
+            // into a reclaimed refcount-table slot and truncates the new refcount block away.
             self.refcount_table[rft_idx] = 0;
             self.file.write_all_at(
                 &0u64.to_be_bytes(),
@@ -729,6 +731,14 @@ impl Qcow2Image {
             if tail_rft_idx != rft_idx {
                 self.set_refcount(tail, 0)?;
             }
+            let covered_start = (rft_idx as u64)
+                .saturating_mul(self.refcount_block_entries)
+                .saturating_mul(self.cluster_size);
+            let covered_end = ((rft_idx as u64) + 1)
+                .saturating_mul(self.refcount_block_entries)
+                .saturating_mul(self.cluster_size);
+            self.free_clusters
+                .retain(|&off| off < covered_start || off >= covered_end);
             self.reserved_meta.remove(&tail);
             self.next_free_offset = tail;
             return Ok(true);
@@ -747,7 +757,9 @@ impl Qcow2Image {
             return Ok(false);
         }
 
-        let dst = self.free_clusters.pop_first().unwrap();
+        let Some(dst) = self.free_clusters.pop_first() else {
+            return Ok(false);
+        };
         self.file.write_all_at(buf, dst)?;
         self.refcount_table[rft_idx] = dst;
         self.file.write_all_at(
@@ -846,32 +858,34 @@ impl Qcow2Image {
             .max(lowest_free.saturating_add(self.cluster_size));
 
         let mut owners: HashMap<u64, Option<Owner>> = HashMap::new();
-        let mut register_owner = |off: u64, owner: Owner| -> bool {
+        let mut register_owner = |off: u64, owner: Option<Owner>| -> bool {
             if !owners.contains_key(&off) && owners.len() >= max_owners {
                 return false;
             }
             owners
                 .entry(off)
                 .and_modify(|slot| *slot = None)
-                .or_insert(Some(owner));
+                .or_insert(owner);
             true
         };
         let l1_len = self.l1_table.len();
         let mut l2_scans = 0usize;
         for l1_idx in 0..l1_len {
-            let l2_off = self.l1_table[l1_idx] & QCOW2_OFFSET_MASK;
+            let l1_entry = self.l1_table[l1_idx];
+            let l2_off = l1_entry & QCOW2_OFFSET_MASK;
             if l2_off == 0 {
                 continue;
             }
-            if l2_off >= window_start
-                && !self.reserved_meta.contains(&l2_off)
-                && !register_owner(l2_off, Owner::L2Table { l1_idx })
-            {
-                if shrank {
-                    self.file.set_len(self.next_free_offset)?;
-                    self.dirty_since_flush = true;
+            if l2_off >= window_start && !self.reserved_meta.contains(&l2_off) {
+                let owner = ((l1_entry & QCOW2_OFLAG_COPIED) != 0)
+                    .then_some(Owner::L2Table { l1_idx });
+                if !register_owner(l2_off, owner) {
+                    if shrank {
+                        self.file.set_len(self.next_free_offset)?;
+                        self.dirty_since_flush = true;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             if l2_scans >= MAX_COMPACT_L2_SCANS {
                 // Abort compaction cleanly rather than scanning unbounded L2 tables
@@ -894,16 +908,17 @@ impl Qcow2Image {
                     continue;
                 }
                 let data_off = entry & QCOW2_OFFSET_MASK;
-                if data_off >= window_start
-                    && !self.reserved_meta.contains(&data_off)
-                    && !register_owner(data_off, Owner::DataCluster { l1_idx, l2_idx })
-                {
-                    // Abort compaction cleanly rather than relocating with an incomplete owners map.
-                    if shrank {
-                        self.file.set_len(self.next_free_offset)?;
-                        self.dirty_since_flush = true;
+                if data_off >= window_start && !self.reserved_meta.contains(&data_off) {
+                    let owner = ((entry & QCOW2_OFLAG_COPIED) != 0)
+                        .then_some(Owner::DataCluster { l1_idx, l2_idx });
+                    if !register_owner(data_off, owner) {
+                        // Abort compaction cleanly rather than relocating with an incomplete owners map.
+                        if shrank {
+                            self.file.set_len(self.next_free_offset)?;
+                            self.dirty_since_flush = true;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
         }
@@ -934,12 +949,23 @@ impl Qcow2Image {
             if dst >= tail {
                 break;
             }
+            // Guard against relocating into a cluster whose refcount block is unallocated:
+            // `set_refcount(dst, 1)` would otherwise allocate a new refcount block at
+            // `next_free_offset`, which `self.next_free_offset = tail` would immediately truncate.
+            let dst_rft_idx = ((dst >> self.cluster_bits) / self.refcount_block_entries) as usize;
+            if (self.refcount_table.get(dst_rft_idx).copied().unwrap_or(0) & QCOW2_OFFSET_MASK) == 0
+            {
+                self.free_clusters.remove(&dst);
+                continue;
+            }
             let Some(Some(owner)) = owners.remove(&tail) else {
                 // Header, refcount table/block, L1 table, or shared cluster at tail — stop here.
                 break;
             };
             relocations += 1;
-            let dst = self.free_clusters.pop_first().unwrap();
+            let Some(dst) = self.free_clusters.pop_first() else {
+                break;
+            };
 
             // Copy cluster payload `tail -> dst`, mark `dst` refcount=1, switch metadata
             // pointer atomically, then drop `tail` refcount to 0 and truncate.
@@ -1787,6 +1813,87 @@ mod tests {
         drop(img);
 
         assert_qemu_img_check(&path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_compaction_does_not_relocate_non_copied_clusters() {
+        let path = std::env::temp_dir().join(format!(
+            "qcow2_non_copied_compact_{}.qcow2",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let cs = 4096u64;
+        let mut img = Qcow2Image::create_empty_with_cluster_bits(&path, 16 * cs, 12).unwrap();
+        let data_a = vec![0x11u8; cs as usize];
+        let data_b = vec![0x22u8; cs as usize];
+        img.write_at(0, &data_a).unwrap();
+        img.write_at(cs, &data_b).unwrap();
+        img.flush().unwrap();
+
+        // Clear QCOW2_OFLAG_COPIED on cluster 1's L2 entry to simulate a shared snapshot cluster.
+        let l2_off = img.l1_table[0] & QCOW2_OFFSET_MASK;
+        let orig_entry = img.load_l2_table(l2_off).unwrap()[1];
+        let uncopied_entry = orig_entry & !QCOW2_OFLAG_COPIED;
+        img.file
+            .write_all_at(&uncopied_entry.to_be_bytes(), l2_off + 8)
+            .unwrap();
+        img.l2_cache.clear();
+
+        // Discard cluster 0 so a free hole exists below cluster 1, triggering compaction.
+        let size_before = img.host_size().unwrap();
+        img.discard(0, cs).unwrap();
+        let size_after = img.host_size().unwrap();
+        assert_eq!(
+            size_after, size_before,
+            "non-COPIED tail cluster must not be relocated or truncated"
+        );
+        let entry_after = img.load_l2_table(l2_off).unwrap()[1];
+        assert_eq!(
+            entry_after, uncopied_entry,
+            "compaction must not fabricate QCOW2_OFLAG_COPIED on shared cluster"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_compaction_skips_free_cluster_with_unallocated_refcount_block() {
+        let path = std::env::temp_dir().join(format!(
+            "qcow2_unalloc_rfb_compact_{}.qcow2",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let cs = 4096u64;
+        let mut img = Qcow2Image::create_empty_with_cluster_bits(&path, 4096 * cs, 12).unwrap();
+        let data = vec![0x5Au8; cs as usize];
+        img.write_at(0, &data).unwrap();
+        img.write_at(cs, &data).unwrap();
+        img.flush().unwrap();
+
+        // Inject a stale free_clusters entry belonging to an unallocated refcount table slot
+        // (simulating a cluster left behind after a refcount block was reclaimed).
+        let rft_idx = 2usize;
+        assert_eq!(img.refcount_table[rft_idx] & QCOW2_OFFSET_MASK, 0);
+        let stale_off = (rft_idx as u64) * img.refcount_block_entries * cs;
+        img.free_clusters.insert(stale_off);
+        let next_before = img.next_free_offset;
+        img.compact_tail_and_shrink().unwrap();
+        assert_eq!(
+            img.refcount_table[rft_idx] & QCOW2_OFFSET_MASK,
+            0,
+            "compaction must not allocate a refcount block for an unallocated rft_idx and truncate it"
+        );
+        assert!(img.next_free_offset <= next_before);
+        img.flush().unwrap();
+        drop(img);
+        // Re-opening must succeed without InvalidData.
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let reopened = Qcow2Image::open(f, false).unwrap();
+        drop(reopened);
         let _ = std::fs::remove_file(&path);
     }
 }

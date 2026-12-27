@@ -1978,7 +1978,7 @@ impl Linux64Guest {
 
                 let mut reader = $stream.try_clone().context("Failed to clone scanner")?;
                 let _ = reader.set_read_timeout(Some(Duration::from_millis(200)));
-                let (tx, rx) = std::sync::mpsc::channel();
+                let (tx, rx) = std::sync::mpsc::sync_channel(4096);
                 let interrupt_injector = runner.vcpu.injector();
                 let interrupt_flag = gdb_interrupt.clone();
                 let gdb_done_reader = gdb_session_done.clone();
@@ -2398,11 +2398,7 @@ fn handle_io_exit(
             val |= u64::from(*byte) << (i * 8);
         }
 
-        let mask = if op_size >= 8 {
-            0xffff_ffff_ffff_ffff
-        } else {
-            (1u64 << (op_size * 8)) - 1
-        };
+        let mask = regs::pio_in_rax_mask(op_size);
 
         Ok(VmAction::WriteRegMasked {
             reg: regs::GPR_RAX,
@@ -2464,20 +2460,30 @@ fn handle_mmio_exit<B: HypervisorBackend>(
     };
 
     let Some(mmio) = decoded else {
-        let rip = vcpu
-            .get_state(sys::NVMM_X64_STATE_GPRS)
-            .map(|s| s.gprs[regs::GPR_RIP])
-            .unwrap_or(0);
-        return Err(anyhow!(
-            "MMIO Fatal: Failed to decode instruction at RIP {rip:#x} (GPA {gpa:#x})."
-        ));
+        static UNDECODED_MMIO_WARNS: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        if UNDECODED_MMIO_WARNS.fetch_add(1, Ordering::Relaxed) < 16 {
+            let rip = vcpu
+                .get_state(sys::NVMM_X64_STATE_GPRS)
+                .map(|s| s.gprs[regs::GPR_RIP])
+                .unwrap_or(0);
+            warn!(
+                "MMIO: failed to decode instruction at RIP {rip:#x} (GPA {gpa:#x}, inst_len={inst_len}); advancing RIP"
+            );
+        }
+        return Ok(VmAction::AdvanceRip(u64::from(inst_len).max(1)));
     };
 
     if !matches!(mmio.size, 1 | 2 | 4 | 8) {
-        return Err(anyhow!(
-            "Unsupported MMIO access width {} at GPA {gpa:#x}",
-            mmio.size
-        ));
+        static UNSUPPORTED_MMIO_WIDTH_WARNS: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        if UNSUPPORTED_MMIO_WIDTH_WARNS.fetch_add(1, Ordering::Relaxed) < 16 {
+            warn!(
+                "MMIO: ignoring unsupported access width {} at GPA {gpa:#x}; advancing RIP by {}",
+                mmio.size, mmio.len
+            );
+        }
+        return Ok(VmAction::AdvanceRip(mmio.len.max(1)));
     }
 
     // Per-vCPU LAPIC MMIO window (0xFEE0_0000..0xFEE0_1000)
@@ -3005,8 +3011,19 @@ fn handle_msr_exit<B: HypervisorBackend>(
         }
         // TSC Deadline (0x6E0)
         0x6E0 => {
-            log::warn!("VMM: Guest accessed TSC-Deadline MSR 0x6E0! (Should be masked)");
-            Ok(VmAction::SetRip(npc))
+            static TSC_DEADLINE_WARNS: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if TSC_DEADLINE_WARNS.fetch_add(1, Ordering::Relaxed) < 8 {
+                log::warn!("VMM: Guest accessed TSC-Deadline MSR 0x6E0! (Should be masked)");
+            }
+            if is_write {
+                Ok(VmAction::SetRip(npc))
+            } else {
+                Ok(VmAction::WriteRdmsr {
+                    val: 0,
+                    next_rip: npc,
+                })
+            }
         }
         // MSR_FS_BASE (0xC0000100) / MSR_GS_BASE (0xC0000101)
         0xC0000100 | 0xC0000101 => {
@@ -3099,8 +3116,19 @@ fn handle_msr_exit<B: HypervisorBackend>(
             }
         }
         _ => {
-            warn!("Unhandled MSR access: msr={msr:#x}, is_write={is_write}, val={val:#x}");
-            Ok(VmAction::SetRip(npc))
+            static UNHANDLED_MSR_WARNS: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if UNHANDLED_MSR_WARNS.fetch_add(1, Ordering::Relaxed) < 32 {
+                warn!("Unhandled MSR access: msr={msr:#x}, is_write={is_write}, val={val:#x}");
+            }
+            if is_write {
+                Ok(VmAction::SetRip(npc))
+            } else {
+                Ok(VmAction::WriteRdmsr {
+                    val: 0,
+                    next_rip: npc,
+                })
+            }
         }
     }
 }

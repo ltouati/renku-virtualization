@@ -176,6 +176,10 @@ struct SharedState<B: HypervisorBackend> {
     blob_mapper: Option<Arc<dyn HostBlobMapper>>,
     shm_bar2_base: u64,
     shm_bar2_size: u64,
+}
+
+#[derive(Default)]
+struct GpuWakeState {
     pending_ctrl: bool,
     pending_cursor: bool,
     pending_reset: bool,
@@ -184,7 +188,7 @@ struct SharedState<B: HypervisorBackend> {
 /// Modern VirtIO 1.0 GPU 2D/3D (VirGL + Venus) device.
 pub struct VirtioGpuDevice<B: HypervisorBackend + 'static> {
     state: Arc<Mutex<SharedState<B>>>,
-    cvar: Arc<Condvar>,
+    wake: Arc<(Mutex<GpuWakeState>, Condvar)>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     /// Used only in synchronous test mode (`new_with_backend`).
@@ -405,7 +409,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
         let mut dev = Self::new_internal(display_width, display_height, false, false, None, None)?;
         let (tx, rx) = mpsc::channel::<(bool, bool)>();
         let state = Arc::clone(&dev.state);
-        let cvar = Arc::clone(&dev.cvar);
+        let wake = Arc::clone(&dev.wake);
         let stop = Arc::clone(&dev.stop);
         let force_virgl_zink = std::env::var("RENKU_VIRGL_ZINK").is_ok_and(|v| v == "1");
         let handle = thread::Builder::new()
@@ -441,7 +445,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                         None
                     };
                 let _ = tx.send((virgl.is_some(), venus.is_some()));
-                Self::worker_loop(state, cvar, stop, &mut virgl, &mut venus);
+                Self::worker_loop(state, wake, stop, &mut virgl, &mut venus);
             })
             .map_err(|e| anyhow::anyhow!("Failed to spawn VirtIO-GPU worker thread: {e}"))?;
 
@@ -543,14 +547,11 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
             blob_mapper: None,
             shm_bar2_base: VIRTIO_GPU_SHM_BAR2_GPA,
             shm_bar2_size: VIRTIO_GPU_SHM_BAR2_SIZE,
-            pending_ctrl: false,
-            pending_cursor: false,
-            pending_reset: false,
         };
 
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
-            cvar: Arc::new(Condvar::new()),
+            wake: Arc::new((Mutex::new(GpuWakeState::default()), Condvar::new())),
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
             inline_virgl: Mutex::new(inline_virgl),
@@ -616,14 +617,15 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
 
     fn worker_loop(
         state: Arc<Mutex<SharedState<B>>>,
-        cvar: Arc<Condvar>,
+        wake: Arc<(Mutex<GpuWakeState>, Condvar)>,
         stop: Arc<AtomicBool>,
         virgl: &mut Option<Box<dyn VirglBackend>>,
         venus: &mut Option<Box<dyn VenusBackend>>,
     ) {
+        let (wake_lock, cvar) = &*wake;
         while !stop.load(Ordering::Acquire) {
             let (do_ctrl, do_cursor, do_reset) = {
-                let mut guard = match state.lock() {
+                let mut guard = match wake_lock.lock() {
                     Ok(g) => g,
                     Err(_) => break,
                 };
@@ -640,21 +642,28 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                let dc = guard.pending_ctrl;
-                let dcur = guard.pending_cursor;
                 let dr = guard.pending_reset;
-                guard.pending_ctrl = false;
-                guard.pending_cursor = false;
-                guard.pending_reset = false;
-                (dc, dcur, dr)
+                if dr {
+                    guard.pending_ctrl = false;
+                    guard.pending_cursor = false;
+                    (false, false, true)
+                } else {
+                    let dc = guard.pending_ctrl;
+                    let dcur = guard.pending_cursor;
+                    guard.pending_ctrl = false;
+                    guard.pending_cursor = false;
+                    (dc, dcur, false)
+                }
             };
 
             if do_reset {
-                let mut guard = match state.lock() {
-                    Ok(g) => g,
-                    Err(_) => break,
-                };
-                Self::unmap_and_clear_all(&mut guard, virgl, venus);
+                if let Ok(mut guard) = state.lock() {
+                    Self::unmap_and_clear_all(&mut guard, virgl, venus);
+                }
+                if let Ok(mut w) = wake_lock.lock() {
+                    w.pending_reset = false;
+                    cvar.notify_all();
+                }
             }
             if do_ctrl {
                 Self::process_controlq_with(&state, virgl, venus);
@@ -666,6 +675,10 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
         // Unmap any remaining guest EPT/NPT blob mappings before `venus` is dropped.
         if let Ok(mut guard) = state.lock() {
             Self::unmap_and_clear_all(&mut guard, virgl, venus);
+        }
+        if let Ok(mut w) = wake_lock.lock() {
+            w.pending_reset = false;
+            cvar.notify_all();
         }
     }
 
@@ -750,6 +763,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                 let height = read_u32_le(req, CTRL_HDR_SIZE + 12);
                 if res_id == 0
                     || state.resources.contains_key(&res_id)
+                    || state.blobs.contains_key(&res_id)
                     || !is_supported_format(format)
                     || width == 0
                     || height == 0
@@ -764,7 +778,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                if state.resources.len() >= MAX_RESOURCES {
+                if state.resources.len() + state.blobs.len() >= MAX_RESOURCES {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -874,14 +888,10 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                             .total_resource_bytes
                             .saturating_sub(blob.size as usize);
                     }
-                } else if let Some(v) = virgl.as_deref_mut() {
-                    v.resource_unref(res_id);
-                    if let Some(removed) = state.resources.remove(&res_id) {
-                        state.total_resource_bytes = state
-                            .total_resource_bytes
-                            .saturating_sub(removed.byte_size);
-                    }
                 } else if let Some(removed) = state.resources.remove(&res_id) {
+                    if let Some(v) = virgl.as_deref_mut() {
+                        v.resource_unref(res_id);
+                    }
                     state.total_resource_bytes = state
                         .total_resource_bytes
                         .saturating_sub(removed.byte_size);
@@ -974,9 +984,6 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     .to_vec();
                 }
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE);
-                if let Some(v) = virgl.as_deref_mut() {
-                    v.resource_detach_iov(res_id);
-                }
                 let Some(res) = state.resources.get_mut(&res_id) else {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
@@ -986,6 +993,9 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 };
+                if let Some(v) = virgl.as_deref_mut() {
+                    v.resource_detach_iov(res_id);
+                }
                 res.backing.clear();
                 encode_ctrl_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id, ctx_id).to_vec()
             }
@@ -1860,7 +1870,10 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                         .to_vec();
                 };
                 let res_id = read_u32_le(req, CTRL_HDR_SIZE);
-                if res_id == 0 || state.resources.contains_key(&res_id) {
+                if res_id == 0
+                    || state.resources.contains_key(&res_id)
+                    || state.blobs.contains_key(&res_id)
+                {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
                         flags,
@@ -1869,7 +1882,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     )
                     .to_vec();
                 }
-                if state.resources.len() >= MAX_RESOURCES {
+                if state.resources.len() + state.blobs.len() >= MAX_RESOURCES {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
                         flags,
@@ -2271,8 +2284,14 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
 
 impl<B: HypervisorBackend + 'static> Drop for VirtioGpuDevice<B> {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.cvar.notify_all();
+        let (wake_lock, cvar) = &*self.wake;
+        if let Ok(_guard) = wake_lock.lock() {
+            self.stop.store(true, Ordering::Release);
+            cvar.notify_all();
+        } else {
+            self.stop.store(true, Ordering::Release);
+            cvar.notify_all();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         } else if let (Ok(mut guard), Ok(mut iv), Ok(mut ivn)) = (
@@ -2311,9 +2330,15 @@ impl<B: HypervisorBackend + 'static> VirtioDeviceActions for VirtioGpuDevice<B> 
 
     fn reset(&mut self) -> anyhow::Result<()> {
         if self.worker.is_some() {
-            let mut guard = self.state.lock().expect("Poisoned gpu lock");
-            guard.pending_reset = true;
-            self.cvar.notify_one();
+            let (wake_lock, cvar) = &*self.wake;
+            let mut wake = wake_lock.lock().expect("Poisoned gpu wake lock");
+            wake.pending_ctrl = false;
+            wake.pending_cursor = false;
+            wake.pending_reset = true;
+            cvar.notify_all();
+            while wake.pending_reset && !self.stop.load(Ordering::Acquire) {
+                wake = cvar.wait(wake).expect("Poisoned gpu wake lock");
+            }
         } else {
             let mut guard = self.state.lock().expect("Poisoned gpu lock");
             let mut iv = self.inline_virgl.lock().expect("Poisoned inline virgl lock");
@@ -2339,13 +2364,14 @@ impl<B: HypervisorBackend + 'static> BorrowMut<VirtioConfig<Queue>> for VirtioGp
 impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioGpuDevice<B> {
     fn queue_notify(&mut self, val: u32) {
         if self.worker.is_some() {
-            let mut guard = self.state.lock().expect("Poisoned gpu lock");
+            let (wake_lock, cvar) = &*self.wake;
+            let mut wake = wake_lock.lock().expect("Poisoned gpu wake lock");
             if val as usize == GPU_CONTROL_Q {
-                guard.pending_ctrl = true;
+                wake.pending_ctrl = true;
             } else if val as usize == GPU_CURSOR_Q {
-                guard.pending_cursor = true;
+                wake.pending_cursor = true;
             }
-            self.cvar.notify_one();
+            cvar.notify_one();
         } else if val as usize == GPU_CONTROL_Q {
             let mut iv = self.inline_virgl.lock().expect("Poisoned inline virgl lock");
             let mut ivn = self.inline_venus.lock().expect("Poisoned inline venus lock");
@@ -3749,5 +3775,120 @@ mod tests {
         let dev = VirtioGpuDevice::<MockBackend>::new(1280, 720).unwrap();
         let guard = dev.state.lock().unwrap();
         assert_ne!(guard.config.device_features & (1u64 << VIRTIO_RING_F_EVENT_IDX), 0);
+    }
+
+    #[test]
+    fn test_virtio_gpu_2d_3d_reject_blob_collision_and_unknown_unref_detach() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap();
+        let dev = VirtioGpuDevice::<MockBackend>::new(640, 480).unwrap();
+        let mut guard = dev.state.lock().unwrap();
+
+        // Pre-populate a blob with res_id = 42.
+        guard.blobs.insert(
+            42,
+            GpuBlobResource {
+                ctx_id: 0,
+                size: 4096,
+                host_ptr: 0x1000,
+                map_info: 1,
+                mapped_offset: None,
+                is_vram_shadow: false,
+            },
+        );
+
+        // 1) RESOURCE_CREATE_2D with colliding blob ID 42 must fail.
+        let mut create_2d = vec![0u8; CTRL_HDR_SIZE + 16];
+        create_2d[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_CREATE_2D.to_le_bytes());
+        create_2d[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&42u32.to_le_bytes());
+        create_2d[CTRL_HDR_SIZE + 4..CTRL_HDR_SIZE + 8]
+            .copy_from_slice(&VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM.to_le_bytes());
+        create_2d[CTRL_HDR_SIZE + 8..CTRL_HDR_SIZE + 12].copy_from_slice(&16u32.to_le_bytes());
+        create_2d[CTRL_HDR_SIZE + 12..CTRL_HDR_SIZE + 16].copy_from_slice(&16u32.to_le_bytes());
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(&mut guard, &mem, &create_2d, None, None);
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+
+        // 2) RESOURCE_CREATE_3D with colliding blob ID 42 must fail.
+        let mut virgl = MockVirgl::default();
+        let mut create_3d = vec![0u8; CTRL_HDR_SIZE + 48];
+        create_3d[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_CREATE_3D.to_le_bytes());
+        create_3d[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&42u32.to_le_bytes());
+        create_3d[CTRL_HDR_SIZE + 16..CTRL_HDR_SIZE + 20].copy_from_slice(&16u32.to_le_bytes());
+        create_3d[CTRL_HDR_SIZE + 20..CTRL_HDR_SIZE + 24].copy_from_slice(&16u32.to_le_bytes());
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &create_3d,
+            Some(&mut virgl),
+            None,
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
+
+        // 3) RESOURCE_UNREF and RESOURCE_DETACH_BACKING for unknown res_id 999 must return
+        //    INVALID_RESOURCE_ID without invoking virgl.
+        let mut unref = vec![0u8; CTRL_HDR_SIZE + 8];
+        unref[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_UNREF.to_le_bytes());
+        unref[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&999u32.to_le_bytes());
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &unref,
+            Some(&mut virgl),
+            None,
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
+        assert!(virgl.ops.is_empty());
+
+        let mut detach = vec![0u8; CTRL_HDR_SIZE + 8];
+        detach[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING.to_le_bytes());
+        detach[CTRL_HDR_SIZE..CTRL_HDR_SIZE + 4].copy_from_slice(&999u32.to_le_bytes());
+        let resp = VirtioGpuDevice::handle_ctrl_cmd_with_venus(
+            &mut guard,
+            &mem,
+            &detach,
+            Some(&mut virgl),
+            None,
+        );
+        assert_eq!(read_u32_le(&resp, 0), VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
+        assert!(virgl.ops.is_empty());
+    }
+
+    #[test]
+    fn test_virtio_gpu_worker_reset_is_synchronous_and_queue_notify_nonblocking() {
+        let mut dev = VirtioGpuDevice::<MockBackend>::new(640, 480).unwrap();
+        let state = Arc::clone(&dev.state);
+        let wake = Arc::clone(&dev.wake);
+        let stop = Arc::clone(&dev.stop);
+        let handle = thread::spawn(move || {
+            let mut virgl: Option<Box<dyn VirglBackend>> = None;
+            let mut venus: Option<Box<dyn VenusBackend>> = None;
+            VirtioGpuDevice::<MockBackend>::worker_loop(state, wake, stop, &mut virgl, &mut venus);
+        });
+        dev.worker = Some(handle);
+
+        // Insert a resource and hold `state` lock while calling `queue_notify` -> must not deadlock.
+        {
+            let state_arc = Arc::clone(&dev.state);
+            let mut guard = state_arc.lock().unwrap();
+            guard.resources.insert(
+                7,
+                GpuResource2d {
+                    width: 16,
+                    height: 16,
+                    format: VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+                    byte_size: 1024,
+                    pixels: vec![0; 1024],
+                    backing: Vec::new(),
+                },
+            );
+            guard.total_resource_bytes = 1024;
+            // Calling queue_notify while state is locked must return immediately (M-9).
+            dev.queue_notify(GPU_CONTROL_Q as u32);
+        }
+
+        // Calling reset() must block until worker finishes clearing resources (H-3).
+        dev.reset().unwrap();
+        let guard = dev.state.lock().unwrap();
+        assert!(guard.resources.is_empty());
+        assert_eq!(guard.total_resource_bytes, 0);
     }
 }

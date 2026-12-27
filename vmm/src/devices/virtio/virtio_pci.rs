@@ -312,13 +312,14 @@ where
                 }
             }
             18 => {
+                let new_status = val as u8;
                 let prev_status = self.device.with_config(|config| {
                     let prev = config.device_status;
-                    config.device_status = val as u8;
+                    config.device_status = new_status;
                     prev
                 });
 
-                if val == 0 {
+                if new_status == 0 {
                     let _ = VirtioDeviceActions::reset(&mut self.device);
                     self.device.with_config(|config| {
                         config.driver_features = 0;
@@ -329,7 +330,7 @@ where
                     });
                     self.selected_queue = 0;
                     (self.irq_ack)();
-                } else if (prev_status & 4) == 0 && ((val as u8) & 4) != 0 {
+                } else if (prev_status & 4) == 0 && (new_status & 4) != 0 {
                     let _ = VirtioDeviceActions::activate(&mut self.device);
                 }
             }
@@ -436,6 +437,29 @@ mod tests {
             let q = &c.queues[0];
             assert!(q.ready());
             assert_eq!(q.desc_table(), 0x20000);
+        });
+    }
+
+    #[test]
+    fn test_virtio_pci_legacy_multibyte_status_zero_triggers_reset() {
+        let mut pci = VirtioPciDevice::new(DummyLegacyDevice::new(), 1, 0x1000, Box::new(|| {}));
+        let base = PioAddress(0xC000);
+
+        // Activate queue 0 and set DRIVER_OK status
+        pci.pio_write(base, 14, &0u16.to_le_bytes());
+        pci.pio_write(base, 8, &0x10u32.to_le_bytes());
+        pci.pio_write(base, 18, &[0x07u8]);
+        pci.device.with_config(|c| {
+            assert_eq!(c.device_status, 0x07);
+            assert!(c.queues[0].ready());
+        });
+
+        // 2-byte write at offset 18 with low byte 0 and high byte 0xFF (val == 0xFF00)
+        // must still trigger full device reset because status byte is 0.
+        pci.pio_write(base, 18, &[0x00u8, 0xFFu8]);
+        pci.device.with_config(|c| {
+            assert_eq!(c.device_status, 0);
+            assert!(!c.queues[0].ready());
         });
     }
 }

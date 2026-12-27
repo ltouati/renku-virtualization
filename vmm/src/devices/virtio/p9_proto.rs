@@ -129,6 +129,7 @@ pub const P9_LOCK_TYPE_UNLCK: u8 = 2;
 // Linux x86_64 errno values returned in Rlerror
 pub const LINUX_EPERM: u32 = 1;
 pub const LINUX_ENOENT: u32 = 2;
+pub const LINUX_EINTR: u32 = 4;
 pub const LINUX_EIO: u32 = 5;
 pub const LINUX_EBADF: u32 = 9;
 pub const LINUX_EAGAIN: u32 = 11;
@@ -209,6 +210,7 @@ pub fn io_error_to_linux_errno(err: &io::Error) -> u32 {
         io::ErrorKind::PermissionDenied => LINUX_EACCES,
         io::ErrorKind::AlreadyExists => LINUX_EEXIST,
         io::ErrorKind::InvalidInput => LINUX_EINVAL,
+        io::ErrorKind::Interrupted => LINUX_EINTR,
         io::ErrorKind::WouldBlock => LINUX_EAGAIN,
         io::ErrorKind::IsADirectory => LINUX_EISDIR,
         io::ErrorKind::NotADirectory => LINUX_ENOTDIR,
@@ -226,6 +228,7 @@ pub fn raw_errno_to_linux(code: i32) -> u32 {
     match code {
         libc::EPERM => LINUX_EPERM,
         libc::ENOENT => LINUX_ENOENT,
+        libc::EINTR => LINUX_EINTR,
         libc::EIO => LINUX_EIO,
         libc::EBADF => LINUX_EBADF,
         libc::EAGAIN => LINUX_EAGAIN,

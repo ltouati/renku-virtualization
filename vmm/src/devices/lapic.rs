@@ -50,8 +50,9 @@ pub struct Lapic<B: HypervisorBackend> {
     ioapic: Option<Arc<Mutex<Ioapic<B>>>>,
 }
 
+// SAFETY: `Lapic` is owned exclusively by a single vCPU thread (`&mut self` for all
+// register accesses); it is `Send` so it can be moved into the vCPU thread, but NOT `Sync`.
 unsafe impl<B: HypervisorBackend> Send for Lapic<B> {}
-unsafe impl<B: HypervisorBackend> Sync for Lapic<B> {}
 
 impl<B: HypervisorBackend> Lapic<B> {
     /// Construct a `Lapic` device backed by raw hypervisor machine/vCPU handles.
@@ -79,7 +80,7 @@ impl<B: HypervisorBackend> Lapic<B> {
     }
 
     #[must_use]
-    pub fn read_reg(&self, offset: u64) -> u32 {
+    pub fn read_reg(&mut self, offset: u64) -> u32 {
         unsafe {
             self.backend
                 .vlapic_read(&*self.machine, &mut *self.vcpu, offset)

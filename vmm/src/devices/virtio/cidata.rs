@@ -203,8 +203,16 @@ impl CloudInitSeed {
     }
 }
 
+fn open_seed_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+}
+
 fn read_optional_capped_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-    match std::fs::File::open(path) {
+    match open_seed_nonblocking(path) {
         Ok(file) => read_capped_open_file(path, file).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow::anyhow!(
@@ -215,7 +223,7 @@ fn read_optional_capped_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 }
 
 fn read_capped_file(path: &Path) -> anyhow::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)
+    let file = open_seed_nonblocking(path)
         .map_err(|e| anyhow::anyhow!("Failed to open cloud-init file '{}': {e}", path.display()))?;
     read_capped_open_file(path, file)
 }
@@ -521,5 +529,11 @@ mod tests {
         let huge = dir.path().join("huge.yaml");
         std::fs::write(&huge, vec![b'a'; MAX_SEED_FILE_BYTES + 1]).unwrap();
         assert!(CloudInitSeed::from_path(&huge).is_err());
+
+        // FIFO must be rejected immediately without blocking (O_NONBLOCK + is_file check)
+        let fifo = dir.path().join("seed.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(CloudInitSeed::from_path(&fifo).is_err());
     }
 }

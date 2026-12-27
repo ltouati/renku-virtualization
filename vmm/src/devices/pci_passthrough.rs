@@ -2,6 +2,7 @@
 
 use crate::devices::pci::{HostBridge, PciDevice};
 use crate::system::backend::HypervisorBackend;
+use crate::system::machine::MachineHandleGuard;
 use crate::system::nvmm::sys::{
     NVMM_MMIO_UC, NVMM_MMIO_WC, NVMM_PCI_BAR_64BIT, NVMM_PCI_BAR_IO, NVMM_PCI_BAR_PREFETCH,
     NvmmIocPciAttach,
@@ -130,7 +131,7 @@ impl PciMmioAllocator {
 /// Generic VFIO-lite PCIe passthrough device backed by `HypervisorBackend`.
 pub struct PciPassthroughDevice<B: HypervisorBackend> {
     backend: Arc<B>,
-    mach: Arc<B::MachineHandle>,
+    mach: Arc<MachineHandleGuard<B>>,
     pt_handle: u32,
     attach_info: NvmmIocPciAttach,
     config: [u8; 256],
@@ -201,7 +202,7 @@ impl<B: HypervisorBackend> PciPassthroughDevice<B> {
     /// `mach` must be a valid initialized machine handle for `backend`.
     pub unsafe fn attach(
         backend: Arc<B>,
-        mach: Arc<B::MachineHandle>,
+        mach: Arc<MachineHandleGuard<B>>,
         cfg: PciPassthroughConfig,
         alloc: &mut PciMmioAllocator,
     ) -> Result<Self> {
@@ -224,7 +225,7 @@ impl<B: HypervisorBackend> PciPassthroughDevice<B> {
     /// `mach` must be a valid initialized machine handle and `info.pt_handle` must be attached.
     pub unsafe fn from_attached(
         backend: Arc<B>,
-        mach: Arc<B::MachineHandle>,
+        mach: Arc<MachineHandleGuard<B>>,
         info: NvmmIocPciAttach,
         cfg: PciPassthroughConfig,
         alloc: &mut PciMmioAllocator,
@@ -504,8 +505,86 @@ impl<B: HypervisorBackend> PciPassthroughDevice<B> {
         }
     }
 
+    fn relocate_bar(&mut self, bar_idx: usize, new_gpa: u64) {
+        let Some(mut bar) = self.bars[bar_idx] else {
+            return;
+        };
+        if bar.immutable || new_gpa == bar.guest_gpa || self.detached || self.quarantined {
+            return;
+        }
+        if new_gpa == 0 || new_gpa.checked_add(bar.size).is_none() {
+            log::warn!(
+                "PciPassthroughDevice: ignoring invalid BAR{bar_idx} relocation GPA {new_gpa:#x}"
+            );
+            return;
+        }
+        if bar.mapped {
+            if let Err(err) = unsafe {
+                self.backend
+                    .gpa_unmap_mmio(&self.mach, bar.guest_gpa, bar.size)
+            } {
+                log::warn!(
+                    "PciPassthroughDevice: BAR{bar_idx} unmap failed during relocation: {err}"
+                );
+                return;
+            }
+            bar.mapped = false;
+        }
+        match unsafe {
+            self.backend.gpa_map_mmio(
+                &self.mach,
+                self.pt_handle,
+                new_gpa,
+                bar.host_hpa,
+                bar.size,
+                bar.memtype,
+            )
+        } {
+            Ok(()) => {
+                bar.guest_gpa = new_gpa;
+                bar.mapped = true;
+                self.bars[bar_idx] = Some(bar);
+            }
+            Err(err) => {
+                log::error!(
+                    "PciPassthroughDevice: BAR{bar_idx} remap to {new_gpa:#x} failed ({err}); restoring {:#x}",
+                    bar.guest_gpa
+                );
+                if unsafe {
+                    self.backend.gpa_map_mmio(
+                        &self.mach,
+                        self.pt_handle,
+                        bar.guest_gpa,
+                        bar.host_hpa,
+                        bar.size,
+                        bar.memtype,
+                    )
+                }
+                .is_ok()
+                {
+                    bar.mapped = true;
+                }
+                self.bars[bar_idx] = Some(bar);
+            }
+        }
+    }
+
     fn sync_msi_to_hardware(&mut self) {
         if let Some((addr, data)) = self.msi_config() {
+            // x86 LAPIC MSI doorbell range is strictly 0xFEE0_0000..=0xFEEF_FFFF, 4-byte aligned.
+            if !(0xFEE0_0000..=0xFEEF_FFFF).contains(&addr) || (addr & 0x3) != 0 {
+                log::warn!(
+                    "PciPassthroughDevice: rejecting invalid guest MSI address {addr:#x} for pt_handle={}",
+                    self.pt_handle
+                );
+                if self.msi_mapped {
+                    let _ = unsafe { self.backend.pci_msi_unmap(&self.mach, self.pt_handle) };
+                    self.msi_mapped = false;
+                    self.msi_addr = 0;
+                    self.msi_data = 0;
+                }
+                return;
+            }
             if (!self.msi_mapped || self.msi_addr != addr || self.msi_data != data)
                 && unsafe {
                     self.backend
@@ -579,22 +658,23 @@ impl<B: HypervisorBackend + 'static> PciDevice for PciPassthroughDevice<B> {
                 return;
             }
             let idx = (off - 0x10) / 4;
-            if let Some(bar) = &mut self.bars[idx] {
+            if let Some(bar) = self.bars[idx] {
                 if val == 0xFFFF_FFFF {
                     self.sizing_lo[idx] = true;
                 } else {
                     self.sizing_lo[idx] = false;
                     if !bar.immutable {
                         let mask = !(bar.size - 1);
-                        bar.guest_gpa = (bar.guest_gpa & 0xFFFF_FFFF_0000_0000)
+                        let new_gpa = (bar.guest_gpa & 0xFFFF_FFFF_0000_0000)
                             | (u64::from(val) & mask & 0xFFFF_FFF0);
+                        self.relocate_bar(idx, new_gpa);
                     }
                     self.sync_bar_config(idx);
                 }
                 return;
             }
             if idx > 0
-                && let Some(prev) = &mut self.bars[idx - 1]
+                && let Some(prev) = self.bars[idx - 1]
                 && prev.is_64bit
             {
                 if val == 0xFFFF_FFFF {
@@ -604,7 +684,8 @@ impl<B: HypervisorBackend + 'static> PciDevice for PciPassthroughDevice<B> {
                     if !prev.immutable {
                         let mask = !(prev.size - 1);
                         let new_hi = (u64::from(val) << 32) & mask;
-                        prev.guest_gpa = new_hi | (prev.guest_gpa & 0xFFFF_FFFF);
+                        let new_gpa = new_hi | (prev.guest_gpa & 0xFFFF_FFFF);
+                        self.relocate_bar(idx - 1, new_gpa);
                     }
                     self.sync_bar_config(idx - 1);
                 }
@@ -618,7 +699,22 @@ impl<B: HypervisorBackend + 'static> PciDevice for PciPassthroughDevice<B> {
             if pos >= 256 || config_byte_is_ro(pos) {
                 continue;
             }
-            self.config[pos] = ((val >> (i * 8)) & 0xFF) as u8;
+            let byte = ((val >> (i * 8)) & 0xFF) as u8;
+            if let Some(msi_off) = self.msi_cap_offset {
+                let msi_start = usize::from(msi_off);
+                // Capability ID (off+0), Next Pointer (off+1), and upper MSI Control byte (off+3)
+                // are read-only; only the Enable bit (bit 0) of MSI Control (off+2) is writable.
+                if pos == msi_start || pos == msi_start + 1 || pos == msi_start + 3 {
+                    continue;
+                }
+                if pos == msi_start + 2 {
+                    self.config[pos] =
+                        (self.config[pos] & !(PCI_MSI_CTRL_ENABLE as u8))
+                            | (byte & (PCI_MSI_CTRL_ENABLE as u8));
+                    continue;
+                }
+            }
+            self.config[pos] = byte;
         }
 
         // Forward canonical 16-bit Command register whenever 0x04..0x05 is touched
@@ -688,7 +784,10 @@ mod tests {
     #[test]
     fn test_passthrough_bar_mapping_and_sizing() {
         let backend = Arc::new(MockBackend::new());
-        let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
         let mut alloc = test_alloc();
         let mut dev = unsafe {
             PciPassthroughDevice::from_attached(
@@ -720,7 +819,10 @@ mod tests {
     #[test]
     fn test_passthrough_command_and_msi_forwarding() {
         let backend = Arc::new(MockBackend::new());
-        let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
         let mut alloc = test_alloc();
         let mut dev = unsafe {
             PciPassthroughDevice::from_attached(
@@ -766,7 +868,10 @@ mod tests {
             cfg.insert((42, 0x50), 0xF8);
             cfg.insert((42, 0x51), 0x02);
         }
-        let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
         let mut alloc = test_alloc();
         let mut dev = unsafe {
             PciPassthroughDevice::from_attached(
@@ -790,7 +895,10 @@ mod tests {
     fn test_passthrough_detach_failure_triggers_dma_quarantine() {
         let backend = Arc::new(MockBackend::new());
         backend.fail_pci_detach.store(true, Ordering::Relaxed);
-        let mach = Arc::new(unsafe { NvmmMachineHandle::zeroed() });
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
         let mut alloc = test_alloc();
         let mut dev = unsafe {
             PciPassthroughDevice::from_attached(
@@ -805,5 +913,77 @@ mod tests {
         let err = dev.detach().expect_err("expected DmaQuarantineError");
         assert_eq!(err.pt_handle, 42);
         assert!(dev.is_quarantined());
+    }
+
+    #[test]
+    fn test_passthrough_rejects_invalid_msi_address_and_preserves_msi_ro_fields() {
+        let backend = Arc::new(MockBackend::new());
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
+        let mut alloc = test_alloc();
+        let mut dev = unsafe {
+            PciPassthroughDevice::from_attached(
+                backend.clone(),
+                mach,
+                sample_attach_info(),
+                PciPassthroughConfig::new(0, 1, 0, 0),
+                &mut alloc,
+            )
+            .expect("attach failed")
+        };
+        let io_mgr = RwLock::new(IoManager::new());
+
+        // Attempt to overwrite MSI Cap ID (0x40), Next Ptr (0x41), and clear 64-bit bit (0x42).
+        dev.write_config(0x40, 0xFF01_9999, 4, &io_mgr);
+        assert_eq!(dev.read_config(0x40, 1), u32::from(PCI_CAP_ID_MSI));
+        assert_eq!(dev.read_config(0x41, 1), 0);
+        // 64-bit bit (0x80) preserved, Enable bit (0x01) set, upper byte remains 0.
+        assert_eq!(
+            dev.read_config(0x42, 2),
+            u32::from(PCI_MSI_CTRL_64BIT | PCI_MSI_CTRL_ENABLE)
+        );
+
+        // Program an out-of-range MSI address (not in 0xFEE0_0000..=0xFEEF_FFFF): must NOT map.
+        dev.write_config(0x44, 0x1000_0000, 4, &io_mgr);
+        dev.write_config(0x48, 0x0000_0000, 4, &io_mgr);
+        dev.write_config(0x4C, 0x0000_0045, 4, &io_mgr);
+        dev.write_config(0x42, u32::from(PCI_MSI_CTRL_ENABLE), 2, &io_mgr);
+        assert!(backend.pci_msi_maps.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_passthrough_mutable_bar_relocation_unmaps_and_remaps_mmio() {
+        let backend = Arc::new(MockBackend::new());
+        let mach = Arc::new(MachineHandleGuard::new(
+            unsafe { NvmmMachineHandle::zeroed() },
+            backend.clone(),
+        ));
+        let mut alloc = test_alloc();
+        let mut cfg = PciPassthroughConfig::new(0, 1, 0, 0);
+        cfg.immutable_bars = false;
+        let mut dev = unsafe {
+            PciPassthroughDevice::from_attached(
+                backend.clone(),
+                mach,
+                sample_attach_info(),
+                cfg,
+                &mut alloc,
+            )
+            .expect("attach failed")
+        };
+        let io_mgr = RwLock::new(IoManager::new());
+
+        // Relocate 32-bit BAR0 from 0xE800_0000 to 0xEC00_0000.
+        dev.write_config(0x10, 0xEC00_0000, 4, &io_mgr);
+        assert_eq!(dev.read_config(0x10, 4), 0xEC00_0000);
+        let unmaps = backend.gpa_mmio_unmaps.lock().unwrap();
+        assert_eq!(unmaps.as_slice(), &[(0xE800_0000, 0x0100_0000)]);
+        let maps = backend.gpa_mmio_maps.lock().unwrap();
+        assert_eq!(
+            maps.last().copied(),
+            Some((42, 0xEC00_0000, 0xFB00_0000, 0x0100_0000, NVMM_MMIO_UC))
+        );
     }
 }

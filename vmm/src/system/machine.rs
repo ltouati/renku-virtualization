@@ -6,31 +6,66 @@ use crate::system::vmachine::vcpu::Vcpu;
 use anyhow::{Result, anyhow};
 use log::debug;
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, RwLock};
 use vm_device::device_manager::IoManager;
 use vm_memory::{
     Address, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, MemoryRegionAddress,
 };
 
+/// Reference-counted hypervisor machine handle that calls `HypervisorBackend::machine_destroy`
+/// only when the final clone (across `Machine`, `PciPassthroughDevice`, `NvmmBlobMapper`, etc.)
+/// drops, and retains mapped guest/IVSHMEM backings so `nvmm_machine_destroy` always runs
+/// before their underlying host mappings are unmapped.
+pub struct MachineHandleGuard<B: HypervisorBackend> {
+    raw: B::MachineHandle,
+    backend: Arc<B>,
+    mapped_guest_mem: Mutex<Vec<GuestMemoryMmap>>,
+    ivshmem_backings: Mutex<Vec<IvshmemHostBacking>>,
+}
+
+impl<B: HypervisorBackend> MachineHandleGuard<B> {
+    #[must_use]
+    pub fn new(raw: B::MachineHandle, backend: Arc<B>) -> Self {
+        Self {
+            raw,
+            backend,
+            mapped_guest_mem: Mutex::new(Vec::new()),
+            ivshmem_backings: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<B: HypervisorBackend> Deref for MachineHandleGuard<B> {
+    type Target = B::MachineHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.raw
+    }
+}
+
+impl<B: HypervisorBackend> Drop for MachineHandleGuard<B> {
+    fn drop(&mut self) {
+        // Runs BEFORE `mapped_guest_mem` and `ivshmem_backings` fields are dropped.
+        unsafe { self.backend.machine_destroy(&self.raw) };
+    }
+}
+
 /// A Virtual Machine instance.
 pub struct Machine<B: HypervisorBackend> {
-    pub(crate) raw: Arc<B::MachineHandle>,
+    pub(crate) raw: Arc<MachineHandleGuard<B>>,
     pub device_mgr: Arc<RwLock<IoManager>>,
     pub(crate) backend: Arc<B>,
-    /// Retained references to mapped guest memory so `Machine::drop` always runs
-    /// `nvmm_machine_destroy` before the underlying `MmapRegion`s are unmapped.
-    mapped_guest_mem: Vec<GuestMemoryMmap>,
-    ivshmem_backings: Vec<IvshmemHostBacking>,
 }
 
 impl<B: HypervisorBackend> Drop for Machine<B> {
     fn drop(&mut self) {
         // Break the IoManager <-> PciHost Arc cycle and drop/join all VirtIO worker
-        // threads BEFORE destroying the NVMM machine or unmapping `mapped_guest_mem`.
+        // threads BEFORE `self.raw` (`MachineHandleGuard`) can drop and destroy the
+        // NVMM machine or unmap guest memory.
         if let Ok(mut mgr) = self.device_mgr.write() {
             *mgr = IoManager::new();
         }
-        unsafe { self.backend.machine_destroy(&self.raw) };
     }
 }
 
@@ -40,23 +75,23 @@ unsafe impl<B: HypervisorBackend> Sync for Machine<B> {}
 impl<B: HypervisorBackend> Machine<B> {
     #[must_use]
     pub fn new(raw: B::MachineHandle, backend: Arc<B>) -> Self {
+        let guard = Arc::new(MachineHandleGuard::new(raw, Arc::clone(&backend)));
         Self {
-            raw: Arc::new(raw),
+            raw: guard,
             device_mgr: Arc::new(RwLock::new(IoManager::new())),
             backend,
-            mapped_guest_mem: Vec::new(),
-            ivshmem_backings: Vec::new(),
         }
     }
 
     pub(crate) fn raw_ptr(&self) -> *const B::MachineHandle {
-        Arc::as_ptr(&self.raw)
+        &**self.raw as *const B::MachineHandle
     }
 
-    /// Return a cloned handle to the underlying hypervisor machine for external
-    /// PCI passthrough / shared-memory devices.
+    /// Return a cloned refcounted handle to the underlying hypervisor machine for external
+    /// PCI passthrough / shared-memory devices. The NVMM machine stays alive until all
+    /// cloned handles drop.
     #[must_use]
-    pub fn raw_handle(&self) -> Arc<B::MachineHandle> {
+    pub fn raw_handle(&self) -> Arc<MachineHandleGuard<B>> {
         self.raw.clone()
     }
 
@@ -119,9 +154,11 @@ impl<B: HypervisorBackend> Machine<B> {
 
     /// Maps memory regions defined in `GuestMemoryMmap` into the VM.
     pub fn map_guest_memory(&mut self, guest_memory: &GuestMemoryMmap) -> Result<()> {
-        // Retain backing before mapping so even a partial failure keeps mapped HVAs alive
-        // until `Machine::drop` calls `nvmm_machine_destroy`.
-        self.mapped_guest_mem.push(guest_memory.clone());
+        // Retain backing inside `MachineHandleGuard` before mapping so even a partial failure
+        // keeps mapped HVAs alive until the last handle drops and calls `nvmm_machine_destroy`.
+        if let Ok(mut mems) = self.raw.mapped_guest_mem.lock() {
+            mems.push(guest_memory.clone());
+        }
         for region in guest_memory.iter() {
             let base = region.start_addr().raw_value();
             let size = region.len() as usize;
@@ -177,9 +214,11 @@ impl<B: HypervisorBackend> Machine<B> {
     pub fn map_ivshmem(&mut self, gpa: u64, size: usize) -> Result<Option<i32>> {
         let mut backing = IvshmemHostBacking::new(size)?;
         let res = backing.map_into_machine(self, gpa);
-        // Retain backing once mapped (or harmlessly keep until drop) so `nvmm_machine_destroy`
+        // Retain backing inside `MachineHandleGuard` once mapped so `nvmm_machine_destroy`
         // always precedes `munmap`.
-        self.ivshmem_backings.push(backing);
+        if let Ok(mut backings) = self.raw.ivshmem_backings.lock() {
+            backings.push(backing);
+        }
         res
     }
 
@@ -194,5 +233,27 @@ impl<B: HypervisorBackend> Machine<B> {
             Arc::clone(&self.backend),
             Arc::clone(&self.raw),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::backend::{MockBackend, NvmmMachineHandle};
+
+    #[test]
+    fn test_machine_handle_guard_defers_destroy_until_last_clone_drops() {
+        let backend = Arc::new(MockBackend::new());
+        let machine = Machine::new(unsafe { NvmmMachineHandle::zeroed() }, Arc::clone(&backend));
+        let cloned = machine.raw_handle();
+
+        // Dropping `Machine` while an external device still holds `raw_handle()` must NOT
+        // call `machine_destroy` yet.
+        drop(machine);
+        assert_eq!(backend.machine_destroys.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Once the final handle drops, `machine_destroy` runs exactly once.
+        drop(cloned);
+        assert_eq!(backend.machine_destroys.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

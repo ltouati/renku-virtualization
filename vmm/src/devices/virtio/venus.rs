@@ -9,15 +9,16 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::system::backend::HypervisorBackend;
+use crate::system::machine::MachineHandleGuard;
 
 /// VirtIO-GPU capset ID for Venus (`VIRGL_RENDERER_CAPSET_VENUS = 4`).
 pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4;
@@ -237,12 +238,12 @@ struct AttachedArea {
 /// exhausting the kernel's `NVMM_MAX_HMAPPINGS` limit.
 pub struct NvmmBlobMapper<B: HypervisorBackend> {
     backend: Arc<B>,
-    mach: Arc<B::MachineHandle>,
+    mach: Arc<MachineHandleGuard<B>>,
     attached: Mutex<Vec<AttachedArea>>,
 }
 
 impl<B: HypervisorBackend> NvmmBlobMapper<B> {
-    pub fn new(backend: Arc<B>, mach: Arc<B::MachineHandle>) -> Self {
+    pub fn new(backend: Arc<B>, mach: Arc<MachineHandleGuard<B>>) -> Self {
         Self {
             backend,
             mach,
@@ -481,11 +482,16 @@ unsafe impl Send for ScanoutBridgeState {}
 struct ScanoutBridge {
     stop: AtomicBool,
     sock_path: PathBuf,
+    client_lock: Arc<Mutex<()>>,
     state: Mutex<ScanoutBridgeState>,
 }
 
 impl ScanoutBridge {
-    fn start(client: *mut c_void, export_fn: Option<FnBlobExportScanout>) -> Arc<Self> {
+    fn start(
+        client: *mut c_void,
+        export_fn: Option<FnBlobExportScanout>,
+        client_lock: Arc<Mutex<()>>,
+    ) -> (Arc<Self>, Option<JoinHandle<()>>) {
         let sock_path = std::env::var("RENKU_RSL_SCANOUT_SOCK")
             .ok()
             .filter(|s| !s.is_empty())
@@ -493,34 +499,55 @@ impl ScanoutBridge {
             .unwrap_or_else(|| PathBuf::from(DEFAULT_VENUS_SCANOUT_SOCK));
         let bridge = Arc::new(Self {
             stop: AtomicBool::new(false),
-            sock_path: sock_path.clone(),
+            sock_path,
+            client_lock,
             state: Mutex::new(ScanoutBridgeState {
                 client,
                 export_fn,
                 blobs: HashMap::new(),
             }),
         });
-        if export_fn.is_some() {
+        let handle = if export_fn.is_some() {
             let b = Arc::clone(&bridge);
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("vmm-venus-scanout".into())
-                .spawn(move || b.serve_loop());
-        }
-        bridge
+                .spawn(move || b.serve_loop())
+                .ok()
+        } else {
+            None
+        };
+        (bridge, handle)
     }
 
     fn serve_loop(&self) {
-        let _ = std::fs::remove_file(&self.sock_path);
-        let Ok(listener) = UnixListener::bind(&self.sock_path) else {
-            log::warn!(
-                "VirtIO-GPU Venus: failed to bind scanout bridge at {}",
-                self.sock_path.display()
-            );
-            return;
+        let listener = match crate::devices::virtio::bind_private_unix_listener(&self.sock_path) {
+            Ok(l) => l,
+            Err(e) => {
+                log::warn!(
+                    "VirtIO-GPU Venus: failed to bind scanout bridge at {}: {e}",
+                    self.sock_path.display()
+                );
+                return;
+            }
         };
-        let _ = std::fs::set_permissions(&self.sock_path, std::fs::Permissions::from_mode(0o600));
         let _ = listener.set_nonblocking(true);
+        let listen_fd = listener.as_raw_fd();
         while !self.stop.load(Ordering::Acquire) {
+            let mut pfd = libc::pollfd {
+                fd: listen_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if prc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if prc == 0 {
+                continue;
+            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
@@ -550,9 +577,7 @@ impl ScanoutBridge {
                         }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(_) => break,
             }
         }
@@ -568,6 +593,11 @@ impl ScanoutBridge {
         drm_format: u32,
         delegate_pid: u32,
     ) -> (i32, u32) {
+        // Lock order: `client_lock` -> `state` (DynVenusBackend never nests them).
+        let _client_guard = match self.client_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return (-5, 0),
+        };
         let mut st = match self.state.lock() {
             Ok(g) => g,
             Err(_) => return (-5, 0),
@@ -610,10 +640,23 @@ impl ScanoutBridge {
     }
 }
 
+/// Copy `dst.len()` bytes from guest-shared memory `src` using relaxed atomic byte loads
+/// instead of constructing a Rust `&[u8]` slice (which is UB under concurrent guest vCPU writes).
+///
+/// # Safety
+/// `src` must be valid for reads of `dst.len()` bytes for the duration of the call.
+unsafe fn copy_guest_shared_bytes(src: *const u8, dst: &mut [u8]) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        // SAFETY: Caller guarantees `src..src + dst.len()` is mapped and readable.
+        *slot = unsafe { AtomicU8::from_ptr(src.add(i) as *mut u8).load(Ordering::Relaxed) };
+    }
+}
+
 /// Live `libvenus_transport.so` client driving `CAPSET_VENUS` for VirtIO-GPU.
 pub struct DynVenusBackend {
     fns: VenusFns,
     client: *mut c_void,
+    client_lock: Arc<Mutex<()>>,
     capset_version: u32,
     capset_data: Vec<u8>,
     /// Maps guest VirtIO-GPU `ctx_id` -> host `venus_client` `ctx_id`.
@@ -621,6 +664,7 @@ pub struct DynVenusBackend {
     /// Maps guest VirtIO-GPU `resource_id` -> owned host `VenusBlob`.
     blob_map: HashMap<u32, OwnedVenusBlob>,
     scanout_bridge: Arc<ScanoutBridge>,
+    scanout_thread: Option<JoinHandle<()>>,
     /// Dynamic VRAM budget for non-mappable `HOST3D` (`HOST_SHADOW`) blobs.
     vram_budget: usize,
 }
@@ -766,15 +810,19 @@ impl DynVenusBackend {
             vk_device_type,
             vram_budget / (1024 * 1024)
         );
-        let scanout_bridge = ScanoutBridge::start(client, fns.blob_export_scanout);
+        let client_lock = Arc::new(Mutex::new(()));
+        let (scanout_bridge, scanout_thread) =
+            ScanoutBridge::start(client, fns.blob_export_scanout, Arc::clone(&client_lock));
         Ok(Box::new(Self {
             fns,
             client,
+            client_lock,
             capset_version: capset.capset_version,
             capset_data,
             ctx_map: HashMap::new(),
             blob_map: HashMap::new(),
             scanout_bridge,
+            scanout_thread,
             vram_budget,
         }))
     }
@@ -782,11 +830,17 @@ impl DynVenusBackend {
 
 impl Drop for DynVenusBackend {
     fn drop(&mut self) {
+        // Stop and join the scanout bridge thread BEFORE disconnecting the Venus client or
+        // unloading `libvenus_transport.so` via `VenusFns::drop` (`dlclose`).
         self.scanout_bridge.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.scanout_thread.take() {
+            let _ = handle.join();
+        }
         if let Ok(mut st) = self.scanout_bridge.state.lock() {
             st.client = ptr::null_mut();
             st.blobs.clear();
         }
+        let _client_guard = self.client_lock.lock();
         let blobs: Vec<OwnedVenusBlob> = self.blob_map.drain().map(|(_, b)| b).collect();
         for mut b in blobs {
             unsafe { (self.fns.blob_destroy)(self.client, b.host_ctx_id, &mut b.blob) };
@@ -860,14 +914,17 @@ impl VenusBackend for DynVenusBackend {
             .collect();
         let cname = CString::new(clean).unwrap_or_else(|_| CString::new("rsl-venus").unwrap());
         let mut host_ctx_id = 0u32;
-        let rc = unsafe {
-            (self.fns.ctx_create_ex)(
-                self.client,
-                VIRTIO_GPU_CAPSET_VENUS,
-                VENUS_CTX_FLAG_VIRGL_VENUS,
-                cname.as_ptr(),
-                &mut host_ctx_id,
-            )
+        let rc = {
+            let _guard = self.client_lock.lock().map_err(|_| -5)?;
+            unsafe {
+                (self.fns.ctx_create_ex)(
+                    self.client,
+                    VIRTIO_GPU_CAPSET_VENUS,
+                    VENUS_CTX_FLAG_VIRGL_VENUS,
+                    cname.as_ptr(),
+                    &mut host_ctx_id,
+                )
+            }
         };
         if rc != 0 {
             return Err(rc);
@@ -877,7 +934,9 @@ impl VenusBackend for DynVenusBackend {
     }
 
     fn ctx_destroy(&mut self, guest_ctx_id: u32) {
-        if let Some(host_ctx_id) = self.ctx_map.remove(&guest_ctx_id) {
+        if let Some(host_ctx_id) = self.ctx_map.remove(&guest_ctx_id)
+            && let Ok(_guard) = self.client_lock.lock()
+        {
             unsafe { (self.fns.ctx_destroy)(self.client, host_ctx_id) };
         }
     }
@@ -906,37 +965,42 @@ impl VenusBackend for DynVenusBackend {
             host_ptr: ptr::null_mut(),
         };
         let effective_flags = venus_blob_create_flags(blob_mem, blob_flags, blob_id);
-        let rc = if let Some(create_with_id) = self.fns.blob_create_with_id {
-            unsafe {
-                create_with_id(
-                    self.client,
-                    host_ctx_id,
-                    guest_res_id,
-                    blob_mem,
-                    effective_flags,
-                    blob_id,
-                    size,
-                    &mut blob,
-                )
-            }
-        } else {
-            unsafe {
-                (self.fns.blob_create)(
-                    self.client,
-                    host_ctx_id,
-                    blob_mem,
-                    effective_flags & !VENUS_BLOB_FLAG_EXACT_RES_ID,
-                    blob_id,
-                    size,
-                    &mut blob,
-                )
+        let rc = {
+            let _guard = self.client_lock.lock().map_err(|_| -5)?;
+            if let Some(create_with_id) = self.fns.blob_create_with_id {
+                unsafe {
+                    create_with_id(
+                        self.client,
+                        host_ctx_id,
+                        guest_res_id,
+                        blob_mem,
+                        effective_flags,
+                        blob_id,
+                        size,
+                        &mut blob,
+                    )
+                }
+            } else {
+                unsafe {
+                    (self.fns.blob_create)(
+                        self.client,
+                        host_ctx_id,
+                        blob_mem,
+                        effective_flags & !VENUS_BLOB_FLAG_EXACT_RES_ID,
+                        blob_id,
+                        size,
+                        &mut blob,
+                    )
+                }
             }
         };
         if rc != 0 || blob.host_ptr.is_null() || blob.size < size {
             log::debug!(
                 "VirtIO-GPU Venus: blob_create(ctx={guest_ctx_id}, res={guest_res_id}, mem={blob_mem}, flags={effective_flags:#x}, bid={blob_id}, sz={size}) failed rc={rc}"
             );
-            if blob.resource_id != 0 {
+            if blob.resource_id != 0
+                && let Ok(_guard) = self.client_lock.lock()
+            {
                 unsafe { (self.fns.blob_destroy)(self.client, host_ctx_id, &mut blob) };
             }
             return Err(if rc != 0 { rc } else { -12 });
@@ -979,6 +1043,7 @@ impl VenusBackend for DynVenusBackend {
         if host_ctx_id != 0
             && venus_blob_needs_attach_barrier(blob_id)
             && let Some(wait_fence) = self.fns.wait_fence
+            && let Ok(_guard) = self.client_lock.lock()
         {
             let mut barrier_fence = 0u64;
             let submit_rc = unsafe {
@@ -1010,7 +1075,9 @@ impl VenusBackend for DynVenusBackend {
         if let Ok(mut st) = self.scanout_bridge.state.lock() {
             st.blobs.remove(&guest_res_id);
         }
-        if let Some(mut owned) = self.blob_map.remove(&guest_res_id) {
+        if let Some(mut owned) = self.blob_map.remove(&guest_res_id)
+            && let Ok(_guard) = self.client_lock.lock()
+        {
             unsafe { (self.fns.blob_destroy)(self.client, owned.host_ctx_id, &mut owned.blob) };
         }
     }
@@ -1023,6 +1090,7 @@ impl VenusBackend for DynVenusBackend {
             return Err(-2);
         };
         if let Some(attach_fn) = self.fns.blob_attach {
+            let _guard = self.client_lock.lock().map_err(|_| -5)?;
             let rc = unsafe { attach_fn(self.client, host_ctx_id, owned.blob.resource_id) };
             if rc != 0 {
                 return Err(rc);
@@ -1039,8 +1107,10 @@ impl VenusBackend for DynVenusBackend {
         ) else {
             return;
         };
-        unsafe {
-            let _ = detach_fn(self.client, host_ctx_id, owned.blob.resource_id);
+        if let Ok(_guard) = self.client_lock.lock() {
+            unsafe {
+                let _ = detach_fn(self.client, host_ctx_id, owned.blob.resource_id);
+            }
         }
     }
 
@@ -1056,27 +1126,44 @@ impl VenusBackend for DynVenusBackend {
         if cmd.len() > VENUS_MAX_INLINE_CS {
             return Err(-22);
         }
+        let _guard = self.client_lock.lock().map_err(|_| -5)?;
         if let Some(blob_sync) = self.fns.blob_sync {
+            let mut page_buf = [0u8; 4096];
+            let mut run_buf = Vec::new();
             for owned in self.blob_map.values_mut() {
                 if owned.host_ctx_id == host_ctx_id && owned.needs_spilled_sync {
                     let len = owned.blob.size as usize;
                     if owned.sync_shadow.len() == len && !owned.blob.host_ptr.is_null() {
-                        let host_slice = unsafe {
-                            std::slice::from_raw_parts(owned.blob.host_ptr as *const u8, len)
-                        };
+                        let base_ptr = owned.blob.host_ptr as *const u8;
                         let mut off = 0usize;
                         while off < len {
                             let end = (off + 4096).min(len);
-                            if host_slice[off..end] != owned.sync_shadow[off..end] {
+                            let chunk_len = end - off;
+                            unsafe {
+                                copy_guest_shared_bytes(
+                                    base_ptr.add(off),
+                                    &mut page_buf[..chunk_len],
+                                );
+                            }
+                            if page_buf[..chunk_len] != owned.sync_shadow[off..end] {
                                 let start = off;
+                                run_buf.clear();
+                                run_buf.extend_from_slice(&page_buf[..chunk_len]);
                                 let mut run_end = end;
                                 while run_end < len {
                                     let next_end = (run_end + 4096).min(len);
-                                    if host_slice[run_end..next_end]
-                                        == owned.sync_shadow[run_end..next_end]
+                                    let next_len = next_end - run_end;
+                                    unsafe {
+                                        copy_guest_shared_bytes(
+                                            base_ptr.add(run_end),
+                                            &mut page_buf[..next_len],
+                                        );
+                                    }
+                                    if page_buf[..next_len] == owned.sync_shadow[run_end..next_end]
                                     {
                                         break;
                                     }
+                                    run_buf.extend_from_slice(&page_buf[..next_len]);
                                     run_end = next_end;
                                 }
                                 let rc = unsafe {
@@ -1090,8 +1177,7 @@ impl VenusBackend for DynVenusBackend {
                                     )
                                 };
                                 if rc == 0 {
-                                    owned.sync_shadow[start..run_end]
-                                        .copy_from_slice(&host_slice[start..run_end]);
+                                    owned.sync_shadow[start..run_end].copy_from_slice(&run_buf);
                                 }
                                 off = run_end;
                             } else {
@@ -1145,10 +1231,12 @@ impl VenusBackend for DynVenusBackend {
                         && owned.sync_shadow.len() == len
                         && !owned.blob.host_ptr.is_null()
                     {
-                        let host_slice = unsafe {
-                            std::slice::from_raw_parts(owned.blob.host_ptr as *const u8, len)
-                        };
-                        owned.sync_shadow.copy_from_slice(host_slice);
+                        unsafe {
+                            copy_guest_shared_bytes(
+                                owned.blob.host_ptr as *const u8,
+                                &mut owned.sync_shadow,
+                            );
+                        }
                     }
                 }
             }
@@ -1242,6 +1330,7 @@ mod tests {
         let bridge = Arc::new(ScanoutBridge {
             sock_path: sock.clone(),
             stop: AtomicBool::new(false),
+            client_lock: Arc::new(Mutex::new(())),
             state: Mutex::new(ScanoutBridgeState {
                 client: 0x1234usize as *mut c_void,
                 export_fn: Some(fake_export),
@@ -1307,6 +1396,17 @@ mod tests {
         bridge.stop.store(true, Ordering::Release);
         let _ = handle.join();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn test_copy_guest_shared_bytes_copies_accurately() {
+        let src: Vec<u8> = (0..4100).map(|i| (i % 251) as u8).collect();
+        let mut dst = vec![0u8; src.len()];
+        unsafe { copy_guest_shared_bytes(src.as_ptr(), &mut dst) };
+        assert_eq!(dst, src);
+
+        let mut empty = [];
+        unsafe { copy_guest_shared_bytes(src.as_ptr(), &mut empty) };
     }
 
     #[test]
