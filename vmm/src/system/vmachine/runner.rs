@@ -51,13 +51,37 @@ pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
 /// Adaptive fallback timeout (in microseconds) for `HLT`ed vCPUs waiting on
 /// in-kernel vLAPIC timers. External VirtIO IRQs and SMP IPIs wake the condvar
 /// immediately (0 us); this fallback only governs timer re-entry cadence:
-/// 1 ms (matches Linux `CONFIG_HZ=1000`) -> 2 ms -> 4 ms when deeply idle.
+/// 25 us -> 50 us -> 100 us -> 250 us -> 500 us -> 1 ms -> 2 ms -> 4 ms when deeply idle.
+///
+/// Starting at 25 us prevents sub-millisecond `clock_nanosleep` / Mesa Venus
+/// `vn_relax()` sleeps from overshooting by ~1 ms, while idle vCPUs ramp to
+/// 4 ms within ~6 ms (~0% idle CPU).
 fn hlt_timeout_us(consecutive_timeouts: u32) -> u64 {
     match consecutive_timeouts {
-        0 => 1_000,
-        1..=2 => 2_000,
+        0 => 25,
+        1 => 50,
+        2 => 100,
+        3 => 250,
+        4 => 500,
+        5 => 1_000,
+        6..=7 => 2_000,
         _ => 4_000,
     }
+}
+
+/// Minimum `vcpu.run()` wall duration between consecutive `HLT` exits that
+/// indicates the guest actually executed work (e.g., an in-kernel vLAPIC timer
+/// IRQ woke a thread that ran and re-armed a short sleep without triggering a
+/// non-`HLT` VMEXIT). A truly idle vCPU re-entering `HLT` with no pending IRQ
+/// exits in ~2-5 us.
+const HLT_ACTIVE_WORK_THRESHOLD: std::time::Duration = std::time::Duration::from_micros(20);
+
+/// Decide whether `consecutive_hlt_timeouts` should reset to 0 after a VMEXIT.
+/// Resets on any non-`Halted` exit or when `vcpu.run()` spent at least
+/// [`HLT_ACTIVE_WORK_THRESHOLD`] executing guest code between `HLT`s.
+fn should_reset_hlt_backoff(exit: &VmExit, run_elapsed: Option<std::time::Duration>) -> bool {
+    !matches!(exit, VmExit::Halted { .. })
+        || run_elapsed.is_some_and(|elapsed| elapsed >= HLT_ACTIVE_WORK_THRESHOLD)
 }
 
 /// VMware hypervisor backdoor I/O port (`IN EAX, DX`) used by Linux's `vmware`
@@ -386,6 +410,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             .load(std::sync::atomic::Ordering::Acquire);
 
         if current_interrupt_count != last_interrupt_count || self.is_stopped() {
+            self.consecutive_hlt_timeouts = 0;
             *halted = false;
             return Ok(());
         }
@@ -407,7 +432,9 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 *halted = false;
                 break;
             }
-            self.consecutive_hlt_timeouts = 0;
+            if !*halted {
+                self.consecutive_hlt_timeouts = 0;
+            }
         }
         if let Some(stats_handler) = self.stats_handler.as_mut() {
             stats_handler(VmStatsEvent::Halted(false));
@@ -436,6 +463,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             .interrupt_request_count
             .load(std::sync::atomic::Ordering::Acquire);
 
+        let hlt_run_start = (self.consecutive_hlt_timeouts > 0).then(std::time::Instant::now);
         let exit = self.vcpu.run()?;
         if log::log_enabled!(log::Level::Debug) {
             if let VmExit::Io { .. } = exit {
@@ -458,7 +486,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         if !matches!(exit, VmExit::Unknown(_)) {
             self.unknown_exit_count = 0;
         }
-        if !matches!(exit, VmExit::Halted { .. }) {
+        if should_reset_hlt_backoff(&exit, hlt_run_start.map(|t| t.elapsed())) {
             self.consecutive_hlt_timeouts = 0;
         }
 
@@ -1032,10 +1060,101 @@ mod tests {
 
     #[test]
     fn test_hlt_timeout_us_adaptive_backoff() {
-        assert_eq!(hlt_timeout_us(0), 1_000);
-        assert_eq!(hlt_timeout_us(1), 2_000);
-        assert_eq!(hlt_timeout_us(2), 2_000);
-        assert_eq!(hlt_timeout_us(3), 4_000);
+        assert_eq!(hlt_timeout_us(0), 25);
+        assert_eq!(hlt_timeout_us(1), 50);
+        assert_eq!(hlt_timeout_us(2), 100);
+        assert_eq!(hlt_timeout_us(3), 250);
+        assert_eq!(hlt_timeout_us(4), 500);
+        assert_eq!(hlt_timeout_us(5), 1_000);
+        assert_eq!(hlt_timeout_us(6), 2_000);
+        assert_eq!(hlt_timeout_us(7), 2_000);
+        assert_eq!(hlt_timeout_us(8), 4_000);
         assert_eq!(hlt_timeout_us(100), 4_000);
+    }
+
+    #[test]
+    fn test_hlt_backoff_resets_after_active_guest_work() {
+        let backend = Arc::new(MockBackend::new());
+        // 1st HLT: exits immediately -> times out -> consecutive_hlt_timeouts = 1.
+        backend.queue_run_behavior(|exit| {
+            exit.reason = crate::system::nvmm::sys::NVMM_EXIT_HALTED;
+            exit.exitstate.rflags = 0x0202; // IF=1
+            0
+        });
+        // 2nd HLT: simulates real in-guest work (timer IRQ + userspace poll) before re-halting.
+        backend.queue_run_behavior(|exit| {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            exit.reason = crate::system::nvmm::sys::NVMM_EXIT_HALTED;
+            exit.exitstate.rflags = 0x0202; // IF=1
+            0
+        });
+
+        let test_machine = Machine::new(
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
+            backend,
+        );
+        let mut vcpu = test_machine.create_vcpu(0).expect("create vcpu");
+        let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
+        let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });
+        let mut state_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64State>() });
+        vcpu.raw.0.exit = &mut *exit_struct;
+        vcpu.raw.0.event = &mut *event_struct;
+        vcpu.raw.0.state = &mut *state_struct;
+
+        let mut runner = VcpuRunner::new(&mut vcpu);
+        assert!(runner.step().unwrap().is_none());
+        assert_eq!(runner.consecutive_hlt_timeouts, 1);
+
+        // Because the 2nd vcpu.run() performed real work (>= HLT_ACTIVE_WORK_THRESHOLD),
+        // consecutive_hlt_timeouts must reset to 0 before waiting and finish at 1 (not 2).
+        assert!(runner.step().unwrap().is_none());
+        assert_eq!(runner.consecutive_hlt_timeouts, 1);
+    }
+
+    #[test]
+    fn test_should_reset_hlt_backoff_thresholds() {
+        let halted = VmExit::Halted {
+            interrupts_disabled: false,
+        };
+        assert!(!should_reset_hlt_backoff(&halted, None));
+        assert!(!should_reset_hlt_backoff(
+            &halted,
+            Some(std::time::Duration::from_micros(0))
+        ));
+        assert!(!should_reset_hlt_backoff(
+            &halted,
+            Some(std::time::Duration::from_micros(19))
+        ));
+        assert!(should_reset_hlt_backoff(
+            &halted,
+            Some(HLT_ACTIVE_WORK_THRESHOLD)
+        ));
+        assert!(should_reset_hlt_backoff(
+            &halted,
+            Some(std::time::Duration::from_micros(200))
+        ));
+        assert!(should_reset_hlt_backoff(&VmExit::Unknown(0), None));
+    }
+
+    #[test]
+    fn test_hlt_backoff_resets_on_interrupt_kick() {
+        let backend = Arc::new(MockBackend::new());
+        let test_machine = Machine::new(
+            unsafe { crate::system::backend::NvmmMachineHandle::zeroed() },
+            backend,
+        );
+        let mut vcpu = test_machine.create_vcpu(0).expect("create vcpu");
+        let waker = vcpu.waker();
+
+        let mut runner = VcpuRunner::new(&mut vcpu);
+        runner.consecutive_hlt_timeouts = 5;
+
+        let before = runner
+            .vcpu
+            .interrupt_request_count
+            .load(std::sync::atomic::Ordering::Acquire);
+        waker.kick().unwrap();
+        runner.wait_for_interrupt(before).unwrap();
+        assert_eq!(runner.consecutive_hlt_timeouts, 0);
     }
 }
