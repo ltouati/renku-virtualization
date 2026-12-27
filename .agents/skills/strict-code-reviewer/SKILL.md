@@ -90,7 +90,7 @@ Evaluate every touched module and interface against these three pillars — bala
 When reviewing Rust code in RSL, cite the rule ID below alongside the finding whenever a pattern is violated. Priority order: **CRITICAL > HIGH > MEDIUM**.
 
 ### Ownership, Borrowing & Shared State (CRITICAL)
-- **`own-ownership-and-channels`**: Prefer exclusive ownership (`&mut self`, `Box<dyn Trait>`, single-owner actor threads) and bounded channels (`mpsc::sync_channel`) over shared mutable cells (`Arc<Mutex<T>>`, `Arc<RwLock<T>>`, `Rc<RefCell<T>>`) whenever cross-thread mutation can be serialized by message passing.
+- **`own-ownership-and-channels`**: Avoid shared mutable state (`Arc<Mutex<T>>`, `Arc<RwLock<T>>`, `Rc<RefCell<T>>`) by default. Prefer exclusive ownership (`&mut self`, `Box<dyn Trait>`, single-owner actor/event-loop threads) and bounded message-passing channels (`mpsc::sync_channel`) over shared cells whenever possible; reserve `Mutex`/`RwLock` strictly for genuine shared boundaries (C/C++ FFI handles, read-mostly allowlists/caches, or zero-copy SHM/hardware rings).
 - **`own-borrow-over-clone`**: Borrow with `&T` and clone only to store, send across threads, or share via `Arc` — never `.clone()` merely to satisfy the borrow checker.
 - **`own-slice-over-vec`**: Accept `&[T]`, `&str`, and `&Path` in parameters rather than `&Vec<T>`, `&String`, or `&PathBuf`.
 - **`own-cow-conditional` / `own-move-large`**: Use `Cow<'a, T>` for conditional allocation; move or `Box` large structs/variants (`mem-box-large-variant`) instead of copying them.
@@ -118,6 +118,7 @@ When reviewing Rust code in RSL, cite the rule ID below alongside the finding wh
 
 ### Concurrency, Channels & Atomics (HIGH)
 - **`async-bounded-channel`**: Always use bounded channels (`mpsc::sync_channel(N)`) on untrusted or producer/consumer boundaries so a stalled peer cannot cause unbounded host/guest OOM; use `try_send` where blocking would deadlock a supervisor or UI looper, and blocking `send` for guaranteed shutdown signals when the receiver never blocks.
+- **`conc-owned-fd-shutdown`**: Never store raw numeric FDs (`AtomicI32`) to shut down sockets across threads (POSIX fd-reuse race); hold an `OwnedFd`-backed stream clone instead.
 - **`conc-atomic-ordering`**: Use the weakest *correct* memory `Ordering` (`Acquire`/`Release`/`AcqRel` for state publication, `Relaxed` for pure counters) — avoid cargo-cult `SeqCst`.
 - **`conc-scoped-threads` / `conc-thread-local`**: Use `std::thread::scope` for short-lived stack borrows; prefer `thread_local!` over `static mut`.
 - **`api-avoid-statics`**: Pass state explicitly instead of hiding mutable state in global `static` items.
