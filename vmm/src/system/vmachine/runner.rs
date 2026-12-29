@@ -51,11 +51,12 @@ pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
 /// Adaptive fallback timeout (in microseconds) for `HLT`ed vCPUs waiting on
 /// in-kernel vLAPIC timers. External VirtIO IRQs and SMP IPIs wake the condvar
 /// immediately (0 us); this fallback only governs timer re-entry cadence:
-/// 25 us -> 50 us -> 100 us -> 250 us -> 500 us -> 1 ms -> 2 ms -> 4 ms when deeply idle.
+/// 25 us -> 50 us -> 100 us -> 250 us -> 500 us -> 1 ms -> 2 ms -> 4 ms ->
+/// 8 ms -> 16 ms -> 32 ms when deeply idle.
 ///
 /// Starting at 25 us prevents sub-millisecond `clock_nanosleep` / Mesa Venus
-/// `vn_relax()` sleeps from overshooting by ~1 ms, while idle vCPUs ramp to
-/// 4 ms within ~6 ms (~0% idle CPU).
+/// `vn_relax()` sleeps from overshooting by ~1 ms, while deeply idle vCPUs
+/// ramp to 32 ms (~31 Hz instead of 250 Hz) to allow deep host Package C-states.
 fn hlt_timeout_us(consecutive_timeouts: u32) -> u64 {
     match consecutive_timeouts {
         0 => 25,
@@ -65,7 +66,10 @@ fn hlt_timeout_us(consecutive_timeouts: u32) -> u64 {
         4 => 500,
         5 => 1_000,
         6..=7 => 2_000,
-        _ => 4_000,
+        8..=11 => 4_000,
+        12..=15 => 8_000,
+        16..=19 => 16_000,
+        _ => 32_000,
     }
 }
 
@@ -1069,7 +1073,11 @@ mod tests {
         assert_eq!(hlt_timeout_us(6), 2_000);
         assert_eq!(hlt_timeout_us(7), 2_000);
         assert_eq!(hlt_timeout_us(8), 4_000);
-        assert_eq!(hlt_timeout_us(100), 4_000);
+        assert_eq!(hlt_timeout_us(11), 4_000);
+        assert_eq!(hlt_timeout_us(12), 8_000);
+        assert_eq!(hlt_timeout_us(16), 16_000);
+        assert_eq!(hlt_timeout_us(20), 32_000);
+        assert_eq!(hlt_timeout_us(100), 32_000);
     }
 
     #[test]
